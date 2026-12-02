@@ -1,13 +1,14 @@
 {
-  "what": "A virtual analog synthesizer: three oscillators per voice, two multimode filters, three LFOs, a modulation matrix, up to 16 voices and two parts. With effects, an arpeggiator, a sequencer and a drum machine. The factory sounds and wavetables are installed by its own installer page.",
-  "author": "J0KERPACK",
+  "what": "J0KERPACK's InfeKt-FM1 virtual analog synth, ported to the M-VAVE SMK-37 Elite. Play Virus-compatible patches, layer or split two of them across the keys, save complete sounds to the 16 pads and edit, back up or load patches over USB in the browser.",
+  "author": "Fenderberg",
   "kinds": [
     "synth"
   ],
-  "play": "https://j0kerpack.github.io/InfeKt-FM1/try.html",
-  "editor": "https://j0kerpack.github.io/InfeKt-FM1/app.html",
-  "cheat": "https://j0kerpack.github.io/InfeKt-FM1/downloads/InfeKt-FM1_Quickstart_EN.pdf",
-  "image": "docs/img/screen.png",
+  "editor": "https://fenderberg.github.io/infekt-elite/editor.html#editor",
+  "image": "docs/card.png",
   "color": "#FF3B33",
-  "sounds": "licensed: factory sound banks by Manuel Schleis (Vengeance Sound), Alan Marcero and Sete and wavetables by Sete, shared with their permission for this firmware; hi-hat samples recorded by the author"
+  "sounds": "licensed: InfeKt-FM1 factory banks by Manuel Schleis (Vengeance Sound), Alan Marcero and Sete, via J0KERPACK, used with permission",
+  "devices": [
+    "m-vave-smk-37-elite"
+  ]
 }
