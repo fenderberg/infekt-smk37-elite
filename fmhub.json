@@ -10,5 +10,6 @@
   "sounds": "licensed: InfeKt-FM1 factory banks by Manuel Schleis (Vengeance Sound), Alan Marcero and Sete, via J0KERPACK, used with permission",
   "devices": [
     "m-vave-smk-37-elite"
-  ]
+  ],
+  "verify": "hub-3692d0c1"
 }
