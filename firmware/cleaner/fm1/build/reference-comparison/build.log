@@ -1,0 +1,84 @@
+In file included from build/cleaner_ble/engine/sy_rv.c:1:
+build/cleaner_ble/engine/sy_cln_rv.c:1056:1: warning: implicit conversion from 'float' to '_Bool' changes value from 16 to true [-Wliteral-conversion]
+RV_NET_FN(rv_net_f, float, RDF, WRF, RPF, WPF, RV_NWF, 1.f, RV_LST, rv_cwp_f, rv_cwm_f)               /* FULL */
+^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/cleaner_ble/engine/sy_cln_rv.c:877:21: note: expanded from macro 'RV_NET_FN'
+                if (RVQ_PDZ && (SC) != 1.f && gfb != 0.f && sy_absf(v) < RVQ_PDZ) *(pw + i) = (T)(int32_t)v; else WP(pw + i, v); \
+                    ^~~~~~~ ~~
+build/cleaner_ble/engine/sy_cln_rv.c:79:17: note: expanded from macro 'RVQ_PDZ'
+#define RVQ_PDZ 16.f                    /* (steps) */
+                ^~~~
+build/cleaner_ble/engine/sy_cln_rv.c:1056:1: warning: implicit conversion from 'float' to '_Bool' changes value from 16 to true [-Wliteral-conversion]
+RV_NET_FN(rv_net_f, float, RDF, WRF, RPF, WPF, RV_NWF, 1.f, RV_LST, rv_cwp_f, rv_cwm_f)               /* FULL */
+^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/cleaner_ble/engine/sy_cln_rv.c:898:17: note: expanded from macro 'RV_NET_FN'
+            if (RVQ_PDZ && (SC) != 1.f && gfb != 0.f && sy_absf(v) < RVQ_PDZ) rg[(ww + bpd) & m] = (T)(int32_t)v; else WR(rg, ww + bpd, v); \
+                ^~~~~~~ ~~
+build/cleaner_ble/engine/sy_cln_rv.c:79:17: note: expanded from macro 'RVQ_PDZ'
+#define RVQ_PDZ 16.f                    /* (steps) */
+                ^~~~
+build/cleaner_ble/engine/sy_cln_rv.c:1058:1: warning: implicit conversion from 'float' to '_Bool' changes value from 16 to true [-Wliteral-conversion]
+RV_NET_FN(rv_net_fh, float, RDF, WRF, RPF, WPF, RV_NWH, 1.f, RV_LSTH, rv_cwp_f, rv_cwm_f)             /* HALF, a float ring */
+^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/cleaner_ble/engine/sy_cln_rv.c:877:21: note: expanded from macro 'RV_NET_FN'
+                if (RVQ_PDZ && (SC) != 1.f && gfb != 0.f && sy_absf(v) < RVQ_PDZ) *(pw + i) = (T)(int32_t)v; else WP(pw + i, v); \
+                    ^~~~~~~ ~~
+build/cleaner_ble/engine/sy_cln_rv.c:79:17: note: expanded from macro 'RVQ_PDZ'
+#define RVQ_PDZ 16.f                    /* (steps) */
+                ^~~~
+build/cleaner_ble/engine/sy_cln_rv.c:1058:1: warning: implicit conversion from 'float' to '_Bool' changes value from 16 to true [-Wliteral-conversion]
+RV_NET_FN(rv_net_fh, float, RDF, WRF, RPF, WPF, RV_NWH, 1.f, RV_LSTH, rv_cwp_f, rv_cwm_f)             /* HALF, a float ring */
+^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/cleaner_ble/engine/sy_cln_rv.c:898:17: note: expanded from macro 'RV_NET_FN'
+            if (RVQ_PDZ && (SC) != 1.f && gfb != 0.f && sy_absf(v) < RVQ_PDZ) rg[(ww + bpd) & m] = (T)(int32_t)v; else WR(rg, ww + bpd, v); \
+                ^~~~~~~ ~~
+build/cleaner_ble/engine/sy_cln_rv.c:79:17: note: expanded from macro 'RVQ_PDZ'
+#define RVQ_PDZ 16.f                    /* (steps) */
+                ^~~~
+build/cleaner_ble/engine/sy_cln_rv.c:1066:1: warning: implicit conversion from 'float' to '_Bool' changes value from 16 to true [-Wliteral-conversion]
+RV_NET_FN(rv_net_hf, RV_W16, RD16, WR16, RP16, WP16, RV_NWF, RVQ_ONE, RV_LST, rv_cwp_16, rv_cwm_16)  /* FULL, 16-bit */
+^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/cleaner_ble/engine/sy_cln_rv.c:877:21: note: expanded from macro 'RV_NET_FN'
+                if (RVQ_PDZ && (SC) != 1.f && gfb != 0.f && sy_absf(v) < RVQ_PDZ) *(pw + i) = (T)(int32_t)v; else WP(pw + i, v); \
+                    ^~~~~~~ ~~
+build/cleaner_ble/engine/sy_cln_rv.c:79:17: note: expanded from macro 'RVQ_PDZ'
+#define RVQ_PDZ 16.f                    /* (steps) */
+                ^~~~
+build/cleaner_ble/engine/sy_cln_rv.c:1066:1: warning: implicit conversion from 'float' to '_Bool' changes value from 16 to true [-Wliteral-conversion]
+RV_NET_FN(rv_net_hf, RV_W16, RD16, WR16, RP16, WP16, RV_NWF, RVQ_ONE, RV_LST, rv_cwp_16, rv_cwm_16)  /* FULL, 16-bit */
+^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+build/cleaner_ble/engine/sy_cln_rv.c:898:17: note: expanded from macro 'RV_NET_FN'
+            if (RVQ_PDZ && (SC) != 1.f && gfb != 0.f && sy_absf(v) < RVQ_PDZ) rg[(ww + bpd) & m] = (T)(int32_t)v; else WR(rg, ww + bpd, v); \
+                ^~~~~~~ ~~
+build/cleaner_ble/engine/sy_cln_rv.c:79:17: note: expanded from macro 'RVQ_PDZ'
+#define RVQ_PDZ 16.f                    /* (steps) */
+                ^~~~
+6 warnings generated.
+In file included from fm1-base/device/unity.c:374:
+cleaner/fm1/app.c:15232:21: warning: unused variable 'st_last' [-Wunused-variable]
+    static uint32_t st_last[5];
+                    ^
+1 warning generated.
+font T: BarlowSemiCondensed-SemiBold.ttf 10px h 12, digit adv 5, 1468 B
+font XS: BarlowSemiCondensed-SemiBold.ttf 12px h 15, digit adv 6, 2554 B
+font S: BarlowSemiCondensed-Medium.ttf 15px h 16, digit adv 7, 3603 B
+font B: BarlowSemiCondensed-Bold.ttf 15px h 16, digit adv 8, 3747 B
+font M: BarlowSemiCondensed-SemiBold.ttf 23px h 24, digit adv 12, 7098 B
+font L: BarlowSemiCondensed-Bold.ttf 31px h 32, digit adv 16, 12756 B
+font set barlow: 31878 B (approx)
+words: 1 own + 51 common -> /dev/shm/infekt-reference.6nCjSaWs/firmware/cleaner/fm1/web/words/e8aaff79f2.json (997 B)
+loader: image 10448 B at 0x1c0a800, bss end 0x1c12540
+loader: ota.bin 8969 B
+  ok    .ram_text: the flash-off code calls nothing in the flash; 494 calls in RAM code that runs with the flash on (390 to RAM, 4 into the flash, 100 indirect)
+  ok    no 64-bit multiply inlined beside a load
+  ok    no soft-double routines (single-precision FPU only)
+  ok    image 579768 B; RAM .data+.bss 73528 B of 73728; pool 298960 B of 307200
+  ok    register access: felucca-bsp only (device/, include/ and the app clean)
+parts    Bluetooth MIDI, Bluetooth MIDI devices, USB audio in, the second core, velocity and pressure  (not built in: WiFi, USB audio out, screen mirroring, backup and restore, USB MIDI host)
+app      /dev/shm/infekt-reference.6nCjSaWs/firmware/cleaner/fm1/build/cleaner-mble.bin  579768 B
+loader   /dev/shm/infekt-reference.6nCjSaWs/firmware/cleaner/fm1/build/loader/ota.bin  8969 B
+package  /dev/shm/infekt-reference.6nCjSaWs/firmware/cleaner/fm1/build/cleaner-mble-1.19.8.fwsc  612125 B, identity FM-1_49011908
+lend_check: ok   the ring 0x1c1f000..0x1c3f000: .bss 0x1c1f000..0x1c28f38 (40760 B, the radio's from 0x1c1ddf0: 4624 B to spare, the shimmer's state 1536 B of them), the stacks 0x1c29000, SH.sp 0x1c2f000
+rv_slot_check: ok   rv_slot 3184 B at 0x1c161e0 (.rt_spare, inside the PC limit to 0x1c16e50); rv_net_f 2778 B (5 register calls: rv_mod_block, rv_mix1, rv_mix2, rv_cwp_f, rv_cwm_f); rv_net_fh 2500 B (5 register calls: rv_mod_block, rv_mix1, rv_mix2, rv_cwp_f, rv_cwm_f); rv_net_hf 3134 B (5 register calls: rv_mod_block, rv_mix1, rv_mix2, rv_cwp_16, rv_cwm_16)
+stack_check: ok   voices_job 1792 B (limit 2048 of 2816, trap at 2560): voices_job 68, sy_voice_render_w 88, vr_osc 368, cln_osc 156, co_runs 472, co_pini 116, co_pevq 96, co_pevt 148, co_pev 124, co_recx 116, co_put 24, co_gkx 16
+copied   /dev/shm/infekt-reference.6nCjSaWs/firmware/cleaner/fm1/build/infekt-fm1-cleaner-multi-ble.fwsc

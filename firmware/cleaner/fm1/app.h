@@ -17,7 +17,16 @@
                                           * Before it the cleaner's test builds "1.18Cnn" ("C": the cleaner build of 1.18;
                                           * C3: the own reverb and shimmer; a build with the own reverb in the development engine's
                                           * place shows an "R" after it, app.c HYB_RVTAG) */
+#if FM1_BOARD_SMK37
+#define APP_NAME "INFEKT ELITE"
+#else
 #define APP_NAME "INFEKT-FM1"            /* the product name (the splash, GLO > ABOUT; a former name until 0.97) */
+#endif
+#if FM1_BOARD_SMK37 && defined(APP_VERSION)
+#define HYB_DISPLAY_VERSION APP_VERSION
+#else
+#define HYB_DISPLAY_VERSION HYB_VERSION
+#endif
 #define APP_SPLASH                       /* the boot image (splash.c, 0.99): drawn if one is stored, else the name: */
 #define APP_SPLASH_RGB RGB(232, 28, 20)  /* red on the image's dark background */
 #define APP_SPLASH_BG RGB(14, 8, 10)
@@ -53,6 +62,9 @@ int hybrid_ble_off(void);
  * update loader looks for a record in bytes 0xF00..0xF07 of each sector from 0xE0000 up, so the object stays shorter
  * than 3584 bytes (its payload from byte 256: those bytes never written, app.c LS_MAXB). The numbers and offsets of the objects never change (an object's number is in its
  * record): new ones go at the end */
+#if FM1_BOARD_SMK37
+#include "elite_storage.h"
+#else
 enum { OBJ_SETTINGS, OBJ_PANEL, OBJ_BLE, OBJ_UB0, OBJ_SEQ = OBJ_UB0 + 27, OBJ_DRUM, OBJ_SEQX, OBJ_DRUMX = OBJ_SEQX + 2,
        OBJ_LSET = OBJ_DRUMX + 3, OBJ_NOBJ };   /* (OBJ_SEQ: the arp sequencer's 32 patterns' heads, app.c sq_*;
                                           * OBJ_DRUM: the drum sequencer's 16, dr_*, and after them the drum kit, kit_*;
@@ -65,6 +77,7 @@ enum { OBJ_SETTINGS, OBJ_PANEL, OBJ_BLE, OBJ_UB0, OBJ_SEQ = OBJ_UB0 + 27, OBJ_DR
     /* the sequencer's patterns */ 0x97000u, /* the drum sequencer's */ 0x99000u,                       \
     /* the rest of their steps */ 0x9B000u, 0x9D000u, 0x9F000u, 0xA1000u, 0xA3000u,   \
     /* the launcher's sets */ 0xE5000u}
+#endif
 
 /* the contract: the platform calls these */
 void app_init(void);

@@ -52,7 +52,24 @@ beside the binary as `infekt-fm1-1.19.8-fm1-base-src.tar.gz`. Unpack it as `firm
 `unifdef` is not needed to build; the host-simulator tests (`tools/perf/host/mk.sh`, `tests/run.sh`) need fm1-base's
 host build.
 
-## Not included, and why
+## SMK-37 Elite port
+
+Fenderberg's Elite port v1.0.0 is based on InfeKt-FM1 1.19.8 by J0KERPACK. The
+[Elite website](https://fenderberg.github.io/infekt-elite/) has the controls, editor, patch manager and downloads.
+The build uses the same JieLi toolchain and AC79 SDK described above.
+
+1. Prepare a checkout of [Fenderberg's fm1-base](https://github.com/fenderberg/fm1-base)
+   with its [felucca-bsp fork](https://github.com/fenderberg/felucca-bsp) under `bsp/`.
+   The exact commits needed are pinned in [the port build script](firmware/ports/smk37-elite/build.sh).
+2. Set `AC79_SDK` to the SDK checkout. Set `JIELI_TOOLCHAIN` if it is outside the script's default location.
+3. Run `bash firmware/ports/smk37-elite/build.sh /path/to/fm1-base`.
+   The script applies the [port's platform changes](firmware/ports/smk37-elite/platform.patch),
+   generates banks A and B from the original installer archive and writes the verified
+   Elite package to `downloads/`.
+
+The Elite package embeds the factory sounds credited in [CREDITS.txt](downloads/CREDITS.txt).
+
+## What the original FM-1 source release leaves out
 
 - Factory banks: the firmware has none (banks A and B stay empty; the player's six banks hold the patches).
 - The development notes, the measured targets and their results, the test banks used during development, and the

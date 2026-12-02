@@ -288,7 +288,7 @@ static void power_from(const char *name, uint32_t kinds)
             memcpy(m0, model, sizeof model);
             rs0 = rs;
             ops = 0;
-            { const uint32_t g = bk_gen; uint32_t nf; bk_free(&nf); rot += nf == 1u && g % BK_ROT == BK_ROT - 1u; }
+            { const uint32_t g = bk_gen[0]; uint32_t nf; bk_free(0, &nf); rot += nf == 1u && g % BK_ROT == BK_ROT - 1u; }
             CHECK(do_save(kind, b, s) == 0, "%s: the save itself", name);
             nops = ops;
             memcpy(prev, model, sizeof model);   /* (prev: the new content) */
@@ -362,7 +362,7 @@ static void t_power(void)
     fill_all(); reboot(); check_all("full");
     power_from("full", 7u);
     for (i = 0; i < 40u; i++) {           /* to the spare's walk: bk_gen % BK_ROT == BK_ROT - 1 */
-        while (bk_gen % BK_ROT != BK_ROT - 1u) do_save(0, rnd() % NB, rnd() % SLOTS);
+        while (bk_gen[0] % BK_ROT != BK_ROT - 1u) do_save(0, rnd() % NB, rnd() % SLOTS);
         power_from("walk", 1u);
         if (i > 2u) break;
     }
@@ -380,7 +380,7 @@ static void t_full(void)
     for (b = 0; b < NB; b++)
         for (s = 0; s < SLOTS; s++) { uint8_t c; bk_read(lsec(b, s), loff(s) + 240u, &c, 1); n += c != 0; }
     CHECK(n == NB * SLOTS, "full: %u slots filled", n);
-    { uint32_t f; bk_free(&f); CHECK(f == 1u, "full: %u free sectors", f); }
+    { uint32_t f; bk_free(0, &f); CHECK(f == 1u, "full: %u free sectors", f); }
     printf("  ok   full: %u slots and their extensions in 54 sectors, one spare\n", n);
 }
 static void t_rot(void)                  /* a payload's bit rotten in the newest copy: the one before it (as storage.c) */

@@ -1,4 +1,17 @@
-# InfeKt-FM1
+# InfeKt for SMK-37 Elite
+
+**Version 1.0.0** brings J0KERPACK's InfeKt-FM1 synthesizer to the M-VAVE SMK-37 Elite. Fenderberg maintains this port and releases it with J0KERPACK's permission.
+
+Play Virus-compatible patches on two parts in Single, Layer, Split or Channels mode. Save both patches and their performance settings to any of the 16 pads. Banks A, C and D hold 384 writable patches, with a further 128 read-only sounds in bank B.
+
+- [Website and installation guide](https://fenderberg.github.io/infekt-elite/#install)
+- [Elite manual](https://fenderberg.github.io/infekt-elite/#guide)
+- [USB Patch Editor](https://fenderberg.github.io/infekt-elite/editor.html#editor) and [Patch Manager](https://fenderberg.github.io/infekt-elite/editor.html#patches)
+- [Firmware and source releases](https://github.com/fenderberg/infekt-smk37-elite/releases) and [build instructions](README-SOURCE.md#smk-37-elite-port)
+
+Thanks to [J0KERPACK](https://github.com/j0kerpack/InfeKt-FM1) for the original synthesizer and to Manuel Schleis, Alan Marcero and Sete for the factory sounds.
+
+## Original InfeKt-FM1
 
 *A virtual analog synthesizer firmware for the M-VAVE FM-1, by J0KERPACK.* Version 1.19.8.
 

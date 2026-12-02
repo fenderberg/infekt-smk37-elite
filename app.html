@@ -2540,7 +2540,9 @@ if (typeof module !== "undefined") module.exports = WV;
 "use strict";
 // ---- the texts: German first, English a click away (the installer's own came in English and Japanese; Japanese is
 //      not carried over). {x}: filled in by t(). Keys with HTML are used by data-th only (fixed markup, no user data).
-const NAME = "InfeKt-FM1";
+const ELITE_MODE = new URLSearchParams(location.search).get("device") === "elite";
+const NAME = ELITE_MODE ? "InfeKt SMK-37 Elite" : "InfeKt-FM1";
+const ELITE_ID = /^SMK-37 Elite_49\d{6}$/;
 const TEXT = {
   de: {
     other: "English", otherlang: "en", tablist: "Bereiche",
@@ -3099,6 +3101,17 @@ let lang = store.get("infekt.lang") === "de" ? "de" : "en";
 function t(k, v) {
   let s = TEXT[lang][k];
   if (s === undefined) s = TEXT.de[k] !== undefined ? TEXT.de[k] : k;
+  if (ELITE_MODE && k === "tab_patches") s = lang === "en" ? "Patch Manager" : "Patchverwaltung";
+  if (ELITE_MODE && k === "tab_editor") s = lang === "en" ? "Patch Editor" : "Patch-Editor";
+  if (ELITE_MODE && k === "org_readonly") s = lang === "en" ? "Bank B is a read-only factory bank." : "Bank B ist eine schreibgeschützte Werksbank.";
+  if (ELITE_MODE && (k.startsWith("org_") || k.startsWith("b_") || k.startsWith("x_")))
+    s = s.replaceAll("InfeKt-FM1", NAME).replaceAll("FM-1", "Elite");
+  if (ELITE_MODE && k === "e_noanswer")
+    s = lang === "en" ? "No reply from the Elite editor over USB." : "Der Elite-Editor antwortet nicht über USB.";
+  if (ELITE_MODE && k === "e_busy")
+    s = lang === "en" ? "Wait for the patch manager to finish." : "Warte, bis die Patchverwaltung fertig ist.";
+  if (ELITE_MODE && ["d_notfound", "d_notfound3", "d_foreign", "d_foreignsel", "d_manualno2", "e_nodev"].includes(k))
+    s = s.replaceAll("FM-1", "SMK-37 Elite");
   if (v) s = s.replace(/\{(\w+)\}/g, (m, x) => (x in v ? String(v[x]) : m));
   return s;
 }
@@ -3193,10 +3206,10 @@ function logTo(el) {                     // follows the newest line, unless the 
 }
 
 // ---- the tabs (the arrow keys move between them; the last one is remembered) ----
-const TABS = ["install", "waves", "patches", "editor", "guide"];
+const TABS = ELITE_MODE ? ["patches", "editor"] : ["install", "waves", "patches", "editor", "guide"];
 let tab = "install";
 function showTab(name, focus = false) {
-  if (!TABS.includes(name)) name = "install";
+  if (!TABS.includes(name)) name = ELITE_MODE ? "editor" : "install";
   tab = name;
   TIP.hide();
   for (const n of TABS) {
@@ -3206,7 +3219,10 @@ function showTab(name, focus = false) {
     $("panel-" + n).hidden = !on;
   }
   if (focus) $("tab-" + name).focus();
-  store.set("infekt.tab", name);
+  if (ELITE_MODE) {
+    document.title = NAME + " · " + t("tab_" + name);
+    if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  } else store.set("infekt.tab", name);
   document.body.classList.toggle("wide", name === "editor");
   document.body.classList.toggle("orgwide", name === "patches" && document.body.dataset.org === "1");
   if (name === "waves") requestAnimationFrame(() => wv.redraw());
@@ -3352,7 +3368,7 @@ function closeLinks() {
 // its identity first; without one (Bluetooth MIDI), the patch hello (and on a port with a usual name the wave hello)
 let scanning = null;
 function scan() {
-  if (DEV.writing) return Promise.resolve(false);
+  if (DEV.writing || (ELITE_MODE && org.busy)) return Promise.resolve(false);
   if (!scanning) scanning = doScan().finally(() => { scanning = null; });
   return scanning;
 }
@@ -3392,6 +3408,10 @@ async function probe(c, usual) {
     try { id = await FW.handshake(link, usual ? 2 : 1); foreign = link.foreign || ""; } finally { link.close(); }   // (other gear: asked once)
   } catch (_) { /* no answer */ }
   rebindAll();
+  if (ELITE_MODE) {
+    if (ELITE_ID.test(foreign)) return { id: { text: foreign, model: "SMK-37 Elite" }, bk: null };
+    return id || foreign ? { foreign: id?.text || foreign } : null;
+  }
   if (!id && foreign) return { foreign };
   if (id && !ownFw(id)) return { id, bk: null };
   const b = await bk.open(c);
@@ -3401,13 +3421,16 @@ async function probe(c, usual) {
   return null;
 }
 async function openApp() {               // the app's own protocols on the answered pair (each answers or not)
-  if (!ownFw(DEV.id)) return;
+  if (!ownFw(DEV.id) || (ELITE_MODE && tab !== "patches")) return;
   if (!bk.link) bk.link = await bk.open();
-  if (!wv.link) wv.link = await wv.open();
+  if (!ELITE_MODE && !wv.link) wv.link = await wv.open();
   DEV.feat = { bank: !!bk.link, waves: !!wv.link };
 }
 // this firmware runs there: its identity (InfeKt / Viral, FM-1_49... or a former one, FM-1_13...), or none (Bluetooth: the patch / wave hello answered)
-function ownFw(id) { return !id || (!FW.IS_OTA(id) && FW.versionOf(id.text).family); }
+function ownFw(id) {
+  if (ELITE_MODE) return ELITE_ID.test(id?.text || "");
+  return !id || (!FW.IS_OTA(id) && FW.versionOf(id.text).family);
+}
 // before anything is sent: the answered pair, searched for when there is none (or it is gone). True: the FM-1 there
 async function ensureDev() {
   if (DEV.writing) return false;
@@ -3430,6 +3453,7 @@ function onPortState(e) {
 }
 function idLabel(id) {                   // the identity as words
   if (!id) return t("d_fwunk");
+  if (ELITE_MODE) return NAME;
   if (FW.IS_OTA(id)) return t("d_loader");
   const v = FW.versionOf(id.text);
   if (v.family) return NAME + " " + (v.version || t("d_dev"));
@@ -3456,7 +3480,7 @@ function setDev(state) {
   else if (state === "update") { l1 = t("d_update"); l2 = at(DEV.port); l3 = idLabel(DEV.id); l4 = DEV.id ? DEV.id.text : ""; led = "on blink"; }
   else if (!L) {
     l1 = t("d_ok"); l2 = at(DEV.port); l3 = idLabel(DEV.id); led = "ok";
-    l4 = (DEV.id ? DEV.id.text + " · " : "") + t("d_feat", { b: t(DEV.feat.bank ? "d_yes" : "d_no"), w: t(DEV.feat.waves ? "d_yes" : "d_no") });
+    l4 = ELITE_MODE ? DEV.id.text : (DEV.id ? DEV.id.text + " · " : "") + t("d_feat", { b: t(DEV.feat.bank ? "d_yes" : "d_no"), w: t(DEV.feat.waves ? "d_yes" : "d_no") });
   }
   $("d-l1").textContent = l1; $("d-l2").textContent = l2 || " "; $("d-l3").textContent = l3 || ""; $("d-l4").textContent = l4 || "";   // (empty: the line takes no room on a phone)
   $("d-led").className = "led " + led;
@@ -4253,7 +4277,11 @@ const bk = (() => {
     const l = await openLink(BK.buReply, pair);
     if (!l) return null;
     const h = await l.ask(BK.buMsg(BU.HELLO), (r) => r.cmd === BU.R_HELLO, 1500);
-    if (h) { l.ver = h.args[0] | 0; return l; }   // (2: the dump and the extension frame, 1.05)
+    if (h) {
+      l.ver = h.args[0] | 0;
+      if (ELITE_MODE) l.banks = h.args[1] === 4 ? 4 : 2;
+      return l;
+    }
     l.close();
     return null;
   };
@@ -4811,7 +4839,7 @@ const bk = (() => {
 //      model's 512-byte singles converted, extension frames) ----
 const org = (() => {
   const { BU } = BK;
-  const N = 128, NB = BU.BANKS.length;
+  const N = 128, NB = ELITE_MODE ? 4 : BU.BANKS.length;
   const V_ORG = 4;                       // (the handshake's version with 06 clear and 07 names)
   const OP = { CLEAR: 0x06, NAMES: 0x07, R_CLEAR: 0x52, R_NAMES: 0x54 };
   const $o = (id) => $("org-" + id);
@@ -4842,7 +4870,8 @@ const org = (() => {
   const dget = (b, i) => (DB.banks[b].pending.has(i) ? DB.banks[b].pending.get(i) : DB.banks[b].slots[i]);
   const get = (sd, i) => (sd === "L" ? lget(i) : dget(DB.cur, i));
   const ver = () => (bk.link ? bk.link.ver | 0 : null);
-  const nbanks = () => BK.banksOf(ver());
+  const nbanks = () => ELITE_MODE ? bk.link?.banks || 2 : BK.banksOf(ver());
+  const bankWritable = (b) => !ELITE_MODE || b !== 1;
   const dirty = () => LB.banks.some((b) => b.dirty) || DB.banks.some((b) => b.pending.size > 0);
   const pendingN = () => DB.banks.reduce((n, b) => n + b.pending.size, 0);
 
@@ -4864,6 +4893,7 @@ const org = (() => {
   }
   function setL(i, it) { const b = lbank(); b.slots[i] = it; b.dirty = true; }
   function setD(i, it, b = DB.cur) {     // queued; back to what the FM-1 holds: nothing queued
+    if (!bankWritable(b)) return;
     const B = DB.banks[b], cur = B.slots[i];
     if ((!it && !cur) || (it && cur && cur.data && same(it, cur))) B.pending.delete(i);
     else B.pending.set(i, it);
@@ -5045,6 +5075,7 @@ const org = (() => {
     return ts;
   }
   function canDev() {
+    if (!bankWritable(DB.cur)) { st.say("org_readonly", null, true); return false; }
     if (!DB.banks[DB.cur].read) { st.say("org_readfirst", null, true); return false; }
     if (DB.cur >= nbanks()) { st.say("b_nobank", { bank: dLetter(DB.cur) }, true); return false; }
     return true;
@@ -5064,7 +5095,10 @@ const org = (() => {
     if (!src.length) { st.say("org_nosel", null, true); return; }
     if (tsd === "L" && !lbank()) newBank(t("org_newname", { n: LB.banks.length + 1 }));
     if (tsd === "D" && !canDev()) return;
-    if (move && from === "D" && !canClear()) { st.say("org_noclear", null, true); return; }
+    if (move && from === "D") {
+      if (!canDev()) return;
+      if (!canClear()) { st.say("org_noclear", null, true); return; }
+    }
     const its = await items(from, src);
     if (!its) return;
     const start = at != null ? at : sel[tsd].size ? Math.min(...sel[tsd]) : -1;
@@ -5095,7 +5129,10 @@ const org = (() => {
     if (busy) return;
     const s = filledSel(sd);
     if (!s.length) { st.say("org_nosel", null, true); return; }
-    if (sd === "D" && (!canDev() || !canClear())) { if (!canClear()) st.say("org_noclear", null, true); return; }
+    if (sd === "D") {
+      if (!canDev()) return;
+      if (!canClear()) { st.say("org_noclear", null, true); return; }
+    }
     snap();
     for (const i of s) set(sd, i, null);
     st.say(sd === "D" ? "org_queuedclear" : "org_cleared", { n: s.length, p: pendingN() });
@@ -5175,6 +5212,7 @@ const org = (() => {
     const L = await link();
     if (!L) return { ok: false };
     const banks = DB.banks.map((B, b) => b).filter((b) => DB.banks[b].pending.size && (!opts.banks || opts.banks.includes(b)));
+    if (banks.some((b) => !bankWritable(b))) { st.say("org_readonly", null, true); return { ok: false }; }
     if (banks.some((b) => b >= nbanks())) { st.say("b_nobank", { bank: banks.filter((b) => b >= nbanks()).map(dLetter).join(", ") }, true); return { ok: false, why: t("b_nobank", { bank: banks.filter((b) => b >= nbanks()).map(dLetter).join(", ") }) }; }
     if (!canClear() && banks.some((b) => changesOf(b).some(([, it]) => !it))) { st.say("org_noclear", null, true); return { ok: false }; }
     if (!opts.quiet && !(await confirmWrite())) { st.say("org_notwritten"); return { ok: false }; }
@@ -5247,6 +5285,7 @@ const org = (() => {
   // did); what was queued for those banks before comes back if it fails
   async function writeFactory(F, onSlot) {
     if (busy) return { ok: false };
+    if (F.some(({ bank }) => !bankWritable(bank))) { st.say("org_readonly", null, true); return { ok: false }; }
     const L = await link();
     if (!L) return { ok: false };
     if (F.some((B) => B.bank >= nbanks())) return { ok: false, why: t("b_nobank", { bank: F.map((B) => dLetter(B.bank)).join(", ") }) };
@@ -5310,6 +5349,7 @@ const org = (() => {
   }
   async function backup(all) {           // the FM-1's bank shown (all: every bank) as one file, as it holds them
     if (busy) return;
+    if (ELITE_MODE && !bk.link && !(await link())) return;
     const banks = all ? BU.BANKS.slice(0, nbanks()) : [DB.cur];
     if (banks.some((b) => !DB.banks[b].read) && !(await readBanks(banks.filter((b) => !DB.banks[b].read)))) return;
     const list = [];
@@ -5407,33 +5447,36 @@ const org = (() => {
     $o("lcount").textContent = b ? t("org_count", { n: nL, s: sel.L.size }) : "";
     // device bank tabs
     const nb = nbanks();
+    if (ELITE_MODE && DB.cur >= nb) { DB.cur = 0; sel.D.clear(); anchor.D = -1; }
     for (const bt of $o("dtabs").querySelectorAll("button")) {
       const k = +bt.dataset.b, p = DB.banks[k].pending.size;
       bt.setAttribute("aria-pressed", k === DB.cur ? "true" : "false");
+      if (ELITE_MODE) bt.hidden = k >= nb;
       bt.disabled = busy || k >= nb;
       bt.dataset.n = p || "";
       bt.classList.toggle("pend", p > 0);
       bt.title = p ? t("org_pend_t", { n: p }) : "";
     }
     const D = DB.banks[DB.cur];
+    const writable = bankWritable(DB.cur);
     $o("dcount").textContent = D.read ? t("org_count", { n: [...Array(N).keys()].filter((i) => dget(DB.cur, i)).length, s: sel.D.size }) : "";
     const P = pendingN();
     $o("dwrite").textContent = P ? t("org_write_n", { n: P }) : t("org_write");
-    $o("dwrite").disabled = busy || !P;
-    $o("dwrite").classList.toggle("hot", P > 0);
-    $o("dstate").textContent = P ? t("org_pending", { n: P }) : "";
-    $o("dstate").className = "small" + (P ? " ounsaved" : "");
+    $o("dwrite").disabled = busy || !P || !writable;
+    $o("dwrite").classList.toggle("hot", P > 0 && writable);
+    $o("dstate").textContent = !writable ? t("org_readonly") : P ? t("org_pending", { n: P }) : "";
+    $o("dstate").className = "small" + (P && writable ? " ounsaved" : "");
     $o("ddiscard").disabled = busy || !D.pending.size;
     $o("dread").textContent = (ver() | 0) >= V_ORG || ver() == null ? t("org_read_all") : t("org_read_bank", { bank: dLetter(DB.cur) });
     $o("dread").disabled = busy;
     $o("dstop").hidden = !busy;
     const nLs = filledSel("L").length, nDs = filledSel("D").length;
-    $o("toR").disabled = $o("mvR").disabled = busy || !nLs;
+    $o("toR").disabled = $o("mvR").disabled = busy || !nLs || !writable;
     $o("toL").disabled = busy || !nDs;
-    $o("mvL").disabled = busy || !nDs || !canClear();
-    $o("swap").disabled = busy || !sel.L.size || sel.L.size !== sel.D.size;
-    $o("clear").disabled = busy || !filledSel(side).length || (side === "D" && !canClear());
-    $o("ren").disabled = busy || filledSel(side).length !== 1;
+    $o("mvL").disabled = busy || !nDs || !writable || !canClear();
+    $o("swap").disabled = busy || !writable || !sel.L.size || sel.L.size !== sel.D.size;
+    $o("clear").disabled = busy || !filledSel(side).length || (side === "D" && (!writable || !canClear()));
+    $o("ren").disabled = busy || filledSel(side).length !== 1 || (side === "D" && !writable);
     $o("undo").disabled = busy || !undo.length;
     for (const id of ["lnew", "lopen", "lclose", "lren", "editget", "dbak", "dbakall"]) $o(id).disabled = busy;
     $o("lclose").disabled = busy || !b; $o("lren").disabled = busy || !b;
@@ -5493,7 +5536,7 @@ const org = (() => {
     box.addEventListener("dragover", (e) => {
       const files = e.dataTransfer && [...(e.dataTransfer.types || [])].includes("Files");
       if (!drag && !files) return;
-      if (sd === "D" && !DB.banks[DB.cur].read) return;
+      if (sd === "D" && (!DB.banks[DB.cur].read || !bankWritable(DB.cur))) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = drag && (drag.sd !== sd ? !e.shiftKey : e.ctrlKey || e.altKey) ? "copy" : files ? "copy" : "move";
       mark(e.target.closest(".orow") || box);
@@ -5515,6 +5558,7 @@ const org = (() => {
   let drag = null, marked = null;
   function mark(el) { if (marked) marked.classList.remove("over"); marked = el; if (el) el.classList.add("over"); }
   function editName(sd, i) {
+    if (sd === "D" && !canDev()) return;
     const r = $o(sd === "L" ? "llist" : "dlist").querySelector(`.orow[data-i="${i}"]`);
     if (!r) return;
     const nm = r.querySelector(".oname"), inp = document.createElement("input");
@@ -5593,7 +5637,7 @@ const org = (() => {
   $o("undo").onclick = doUndo;
   $o("lempty").onchange = () => { showEmpty.L = $o("lempty").checked; render(); };
   $o("dempty").onchange = () => { showEmpty.D = $o("dempty").checked; render(); };
-  for (const b of BU.BANKS) {
+  for (const b of BU.BANKS.slice(0, NB)) {
     const bt = document.createElement("button");
     bt.type = "button"; bt.className = "plain small"; bt.dataset.b = b; bt.textContent = dLetter(b);
     bt.onclick = () => { if (busy) return; DB.cur = b; sel.D.clear(); anchor.D = -1; side = "D"; if (!DB.banks[b].read && (ver() | 0) < V_ORG && bk.link) st.say("org_readhint", { bank: dLetter(b) }); render(); };
@@ -6316,6 +6360,7 @@ const ed = (() => {
   // ---- connecting: hello (also the keepalive, while the tab is shown), the dump; bye when it is left ----
   async function connect() {
     if (self.link) return true;
+    if (ELITE_MODE && org.busy) { st.say("e_busy", null, true); return false; }
     if (DEV.writing) { st.say("e_busy", null, true); return false; }
     want = true; paintLcd();
     if (!livePair() || DEV.state !== "ok") await scan();
@@ -6423,8 +6468,8 @@ const LSET = (() => {
   const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
   const unhex = (h) => (typeof h === "string" && /^([0-9a-fA-F]{2})*$/.test(h) ? Uint8Array.from(h.match(/../g) || [], (x) => parseInt(x, 16)) : null);
   const name = (rec, q) => String.fromCharCode(...rec.slice(76 + 10 * q, 86 + 10 * q)).replace(/[^\x20-\x7e]/g, " ").trimEnd();
-  const valid = (rec) => rec && rec.length === REC && rec[0] === 0x4C && rec[1] === 0x53 && (rec[2] === 1 || rec[2] === 2);   // (2: 1.18C30's,
-                                        // the init patch's number moved; the firmware takes both)
+  const valid = (rec) => rec && rec.length === REC && rec[0] === 0x4C && rec[1] === 0x53 &&
+    (rec[2] === 1 || rec[2] === 2 || (ELITE_MODE && rec[2] === 3));
   function decode(rec, tags) {          // the record's fields, for the file's reader
     const rows = [];
     for (let r = 0; r < 16; r++) {
@@ -6583,8 +6628,23 @@ const LSET = (() => {
 })();
 
 // ---- start: the language, the tab (the address's #name, else the last one), the device if MIDI is allowed already ----
+if (ELITE_MODE) {
+  document.querySelector(".brand h1").textContent = NAME;
+  document.querySelector(".brand img").alt = "InfeKt by J0KERPACK";
+  for (const id of ["install", "waves", "guide"]) {
+    $("tab-" + id).hidden = true;
+    $("panel-" + id).hidden = true;
+  }
+  $("org-open").closest(".orgbar").hidden = true;
+  org.show(true);
+  const link = document.createElement("a");
+  link.href = "elite.html";
+  link.textContent = NAME;
+  document.querySelector(".brand").append(link);
+  if (!store.get("infekt.lang")) lang = "en";
+}
 applyLang();
-showTab((location.hash || "").slice(1) || store.get("infekt.tab") || "install");
+showTab(location.hash.slice(1) || (ELITE_MODE ? "editor" : store.get("infekt.tab") || "install"));
 setDev(navigator.requestMIDIAccess ? "idle" : "nomidi");
 window.addEventListener("hashchange", () => { const h = location.hash.slice(1); if (TABS.includes(h)) showTab(h); });
 (async () => {                           // no prompt at load: only when the browser already allows MIDI with SysEx

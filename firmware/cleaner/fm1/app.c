@@ -78,7 +78,9 @@
 #define PA_N 128u                        /* bank A's slots */
 #define PB_0 PA_N                        /* bank B's first */
 #define PU_0 (PB_0 + BANKB_N)            /* the user banks' first (C001) */
+#ifndef UB_BANKS
 #define UB_BANKS 6u                      /* C .. H (1.18C30; C, D, E before: UB_BANKS_OLD) */
+#endif
 #define UB_BANKS_OLD 3u
 #define UB_SLOTS 128u
 #define UB_N (UB_BANKS * UB_SLOTS)
@@ -156,10 +158,31 @@ static uint32_t old_of_patch(uint32_t p)   /* (a patch the first releases do not
 {
     return p < OLD_A_N && p < BANK_N ? p : p >= PB_0 && p < PU_0 ? OLD_A_N + p - PB_0 : OLD_INIT;
 }
+#if FM1_BOARD_SMK37
+#include "elite_factory.inc"
+static int elite_bank_b(uint32_t p) { return p >= PB_0 && p < PU_0; }
+#define ELITE_OLD_INIT (PU_0 + UB_SLOTS)
+static uint32_t elite_old_patch(uint32_t p)
+{
+    return p < ELITE_OLD_INIT ? p : p == ELITE_OLD_INIT ? PATCH_INIT : PATCH_N;
+}
+/* The hardware and USB names are A/B/C/D. The writable storage indices omit B. */
+static uint32_t ub_wire_bank(uint32_t bank)
+{
+    return !bank ? 0u : bank == 1u ? UB_BANKS : bank - 1u;
+}
+static char ub_bank_letter(uint32_t bank) { return (char)('A' + bank + (bank != 0u)); }
+#else
+static uint32_t ub_wire_bank(uint32_t bank) { return bank; }
+static char ub_bank_letter(uint32_t bank) { return (char)(UB_L0 + bank); }
+#endif
 static const uint8_t *ub_bytes(uint32_t u);
 static const uint8_t *patch_bytes(uint32_t i)   /* (a user patch: read from the store into ub_cache; an empty slot:
                                                  * the init patch). Main loop only */
 {
+#if FM1_BOARD_SMK37
+    if (elite_bank_b(i)) return elite_factory_b + (i - PB_0) * 256u;
+#endif
     if (i >= PU_0 && i < PATCH_INIT) return ub_bytes(i - PU_0);
     return INIT_PATCH;
 }
@@ -265,15 +288,20 @@ static int store_recent(void)            /* a flash write ended less than STORE_
  * page at a time, so the app needs no 3840-byte buffer; the RAM is short). Main loop only */
 #define UB_PER 15u
 #define UB_OBJS 9u
+#define BK_NLOG (UB_BANKS * UB_OBJS)
+#if !FM1_BOARD_SMK37
 _Static_assert(OBJ_SEQ == OBJ_UB0 + UB_BANKS_OLD * UB_OBJS && UB_OBJS * UB_PER >= UB_SLOTS, "the user banks' objects "
                "(OBJ_UB0 .. OBJ_SEQ - 1: 1.18C29's banks, the store's first sectors)");
-#define BK_NLOG (UB_BANKS * UB_OBJS)
 #define BK_NOLD (UB_BANKS_OLD * UB_OBJS)
 #define BK_OBJ0 OBJ_UB0
+#endif
 #define BK_ATTR UI_LATE
 #define BK_STORE_OK() plat_store_ok()    /* (a flash part not known: RAM only, every save fails, as the platform's) */
+#if FM1_BOARD_SMK37
+#define BK_DEFAULT_BYTE(l, off) ((l) < BK_FIRST_NLOG ? elite_factory[(l) * 3840u + (off)] : 0u)
+#endif
 #include "bankstore.c"
-_Static_assert(BK_NLOG + 1u <= BK_NPH, "the six banks and a spare in 0xA5000..0xDBFFF");
+_Static_assert(BK_NLOG + 1u <= BK_NPH, "the user banks and a spare fit");
 static int ub_same(uint32_t l, uint32_t off, const void *src, uint32_t n)   /* 1: the store holds these bytes there
                                           * already (a write would change nothing: none, as store_same) */
 {
@@ -330,7 +358,7 @@ static void ub_scan(void)                /* power-on: the store's sectors found 
     for (u = 0; u < UB_N; u++) {
         uint8_t c = 0;
         if (!(u & 7u)) ub_full[u >> 3] = 0;
-        if (bk_ph[ub_obj(u)] && bk_read(ub_obj(u), ub_off(u) + 240u, &c, 1u) == 0 && c)
+        if (bk_read(ub_obj(u), ub_off(u) + 240u, &c, 1u) == 0 && c)
             ub_full[u >> 3] |= (uint8_t)(1u << (u & 7u));
     }
 }
@@ -532,6 +560,9 @@ static int ub_stage(uint32_t u)          /* ub_cache (a patch from SysEx) into s
 
 static int patch_filled(uint32_t p)      /* a patch to load: A's filled slots, B, a filled user slot, the init patch */
 {
+#if FM1_BOARD_SMK37
+    if (elite_bank_b(p)) return 1;
+#endif
     return p < PU_0 ? 0 : p < PATCH_INIT ? ub_filled(p - PU_0) : p == PATCH_INIT;
 }
 /* ------------------------------------------------------------- settings --- */
@@ -977,6 +1008,11 @@ enum { EN_ALL, EN_DRUMS, EN_MIDI, EN_N };   /* settings_t eng: SYNTH+DRUMS, DRUM
 #define PT_V1 1u                         /* settings_t pt_ok: patch (and mx_patch) in 1.18C29's index (three user banks:
                                           * the init patch OLD_PATCH_INIT) */
 #define PT_V2 2u                         /* (1.18C30) in this one (six user banks, the init patch PATCH_INIT) */
+#if FM1_BOARD_SMK37
+#define PT_CURRENT 3u                    /* the Elite's C/D banks take the old INIT index */
+#else
+#define PT_CURRENT PT_V2
+#endif
 #define PM_V1 1u
 #define PM_DEF 0x100u                    /* settings_t pm: the control's default */
 #define PM_SMART 0x101u                  /* settings_t pm: the smart choice (play_smart) */
@@ -1420,6 +1456,11 @@ static UI_LATE int ln_back(void);
 #define LS_M1 0x53u
 #define LS_V1 1u                         /* (1.18C27 .. C29: pt in 1.18C29's index, the init patch OLD_PATCH_INIT) */
 #define LS_V2 2u                         /* (1.18C30: in this one; a record of LS_V1 read as one of LS_V2, ls_v1) */
+#if FM1_BOARD_SMK37
+#define LS_CURRENT 3u                    /* Elite C/D patch indices */
+#else
+#define LS_CURRENT LS_V2
+#endif
 typedef struct {
     uint8_t m0, m1, ver, fl;             /* LS_M0, LS_M1, LS_V2 (LS_V1); fl 0 (none yet) */
     uint8_t ln[LN_ROWS][4];              /* the rows as set.ln */
@@ -1829,6 +1870,10 @@ static uint32_t evq[EVQ];
 static volatile uint32_t ev_w, ev_r;
 static volatile int32_t patch_req = -1;  /* a patch to load */
 static uint8_t pbuf[256] PLAT_POOL;      /* the patch the engine loads next (the bank's with its edits) */
+#if FM1_BOARD_SMK37
+#define PATCH_REQ_PAIR 0x4000
+static uint8_t elite_pbuf_b[256];
+#endif
 /* the user wave bank (waves.c, 0.90): a slot written or cleared moves uw_seq; the audio interrupt then builds the
  * tables holding it again (uw_render, one a block) until uw_seen catches up */
 static volatile uint8_t uw_seq PLAT_POOL;
@@ -4779,7 +4824,15 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 #ifdef HYB_MULTI
         sy_synth *pp = patch_req & PATCH_REQ_B ? &SB : &S;   /* (two parts: PATCH_REQ_B, part B's) */
         sy_all_off(pp);
-        const uint32_t tb = S.patch[TP_BYTE];   /* (the tempo running) */
+        uint32_t tb = S.patch[TP_BYTE];   /* (the tempo running) */
+#if FM1_BOARD_SMK37
+        if (patch_req & PATCH_REQ_PAIR) {
+            sy_all_off(&SB);
+            sy_load_patch(&SB, elite_pbuf_b);
+            if (sqr[1].hold) sy_set_param(&SB, 129, 0);
+            tb = pbuf[TP_BYTE];          /* the pad's tempo, or the running one during playback */
+        }
+#endif
         sy_all_off(pp);
         sy_load_patch(pp, pbuf);
         if (sqr[pp == &SB].hold) sy_set_param(pp, 129, 0);   /* (the part's sequencer has a pattern: its
@@ -5131,6 +5184,23 @@ void app_panic(void)
 
 
 static UI_LATE void fv_load(void);
+#if FM1_BOARD_SMK37
+#include "elite_pad_store.h"
+static uint16_t elite_saved_pads, elite_multi_pads;
+#define EL_HOLD_OFF 3112u             /* immediately past the favorites in OBJ_LSET */
+static uint8_t elite_replace, elite_mode_dirty;
+static void elite_pad_scan(void)
+{
+    elite_pad_v1 old;
+    uint8_t mode;
+    elite_replace = plat_store_read(OBJ_LSET, EL_HOLD_OFF, &mode, 1) == 1 && mode == 1;
+    elite_saved_pads = elite_multi_pads = 0;
+    for (unsigned p = 0; p < FV_N; p++) {
+        if (elite_pad_read(p, &elite_pad_buf)) elite_multi_pads |= 1u << p;
+        if ((elite_multi_pads & (1u << p)) || elite_pad_read_v1(p, &old)) elite_saved_pads |= 1u << p;
+    }
+}
+#endif
 static uint8_t shadow[SH_LEN];           /* the patch as the screen and the knobs see it (the engine's copy follows
                                           * through the queue; its extension past it: SH_LEN) */
 static uint8_t sx_edit;                  /* shadow holds a single from SysEx (app_sysex), not set.patch: no edits are
@@ -5288,7 +5358,7 @@ static void settings_defaults(settings_t *s)
     if (host_old_def) s->lat = LAT_LOW;  /* (the host's "glold") */
 #endif
     s->patch = 0;                        /* (A001) */
-    s->pt_ok = PT_V2;
+    s->pt_ok = PT_CURRENT;
     qa_defaults(s);
     glo_defaults(s);
     pm_defaults(s);
@@ -5373,11 +5443,18 @@ static UI_SMALL int settings_load(settings_t *s)
         if (n >= SET_LEN_V11 && s->mx_patch == OLD_PATCH_INIT) s->mx_patch = (uint16_t)PATCH_INIT;
         else if (n >= SET_LEN_V11 && s->mx_patch > OLD_PATCH_INIT) s->mx_patch = (uint16_t)PATCH_N;
 #endif
-        s->pt_ok = PT_V2;
+        s->pt_ok = PT_CURRENT;
     }
-    if (n < SET_LEN_V6 || s->pt_ok != PT_V2 || s->patch >= PATCH_N) {   /* (a release before the user banks) */
+#if FM1_BOARD_SMK37
+    if (n >= SET_LEN_V6 && s->pt_ok == PT_V2) {
+        s->patch = (uint16_t)elite_old_patch(s->patch);
+        if (n >= SET_LEN_V11) s->mx_patch = (uint16_t)elite_old_patch(s->mx_patch);
+        s->pt_ok = PT_CURRENT;
+    }
+#endif
+    if (n < SET_LEN_V6 || s->pt_ok != PT_CURRENT || s->patch >= PATCH_N) {   /* (a release before the user banks) */
         s->patch = (uint16_t)patch_of_old(s->patch8);
-        s->pt_ok = PT_V2;
+        s->pt_ok = PT_CURRENT;
     }
     s->sq_pad &= SQ_DISARM | DR_DISARM;  /* (PATTERN NONE; an older object: its padding, 0) */
     if (n < SET_LEN_V7 || s->sq_ok != SQ_V1 || s->sq_pat >= SQ_PATS) {
@@ -5473,7 +5550,11 @@ void app_init(void)
     sy_prof_clock = plat_ticks24;
     if (!HYB_ONE_CORE && plat_cpu2_set(1) == 0)   /* the second core: half the voices (only here, at power-on) */
         sy_set_cpu2(plat_cpu2_run, plat_cpu2_wait);
+#if FM1_BOARD_SMK37
+    const int elite_first_start = !settings_load(&set);
+#else
     settings_load(&set);
+#endif
 #ifdef HYB_MULTI
     pv_vol[0] = (uint8_t)pv_saved(0);    /* (1.19.7: VOL A / B as saved) */
     pv_vol[1] = (uint8_t)pv_saved(1);
@@ -5512,6 +5593,12 @@ void app_init(void)
     plat_audio_fifo(lat_fifo());         /* MED, HIGH: the platform renders one or two blocks ahead */
     ub_scan();
     fv_load();                           /* (1.18C33: PRESET's favorites) */
+#if FM1_BOARD_SMK37
+    elite_pad_scan();
+#endif
+#if FM1_BOARD_SMK37
+    if (elite_first_start && fv.n) set.patch = fv.p[0];
+#endif
 #ifdef HYB_MULTI
     sq_mi = 1;                           /* (SEQ B's pattern) */
     sq_load(set.sqb_pat);
@@ -5738,7 +5825,10 @@ static UI_LATE void mute_hint_run(void)  /* app_frame, after input and the launc
 static void patch_tag(char *s, uint32_t p)   /* "C012": patch p's bank and slot; "INIT" (4 characters and a 0) */
 {
     if (p >= PATCH_INIT) { s[0] = 'I'; s[1] = 'N'; s[2] = 'I'; s[3] = 'T'; }   /* (the init patch) */
-    else { s[0] = (char)('A' + (p - PU_0) / 128u); put_num(s + 1, p % 128u + 1u, 3); }   /* (the user banks: A .. F) */
+#if FM1_BOARD_SMK37
+    else if (elite_bank_b(p)) { s[0] = 'B'; put_num(s + 1, p - PB_0 + 1u, 3); }
+#endif
+    else { s[0] = ub_bank_letter((p - PU_0) / UB_SLOTS); put_num(s + 1, p % UB_SLOTS + 1u, 3); }
     s[4] = 0;
 }
 static void name_label(char *s, uint32_t p, const char *nm)   /* "A012 NAME": patch p, its name nm (10 bytes) */
@@ -5758,6 +5848,16 @@ static void patch_label(char *s, uint32_t p, const uint8_t *b)   /* (its name fr
                                                      * buffer holding a SysEx single: "SysEx NAME") */
 {
     name_label(s, p, (const char *)b + 240);
+#if FM1_BOARD_SMK37
+    unsigned state = b == shadow ? sx_edit : 0u;
+#ifdef HYB_MULTI
+    if (b == shadow_o) state = sx_o;
+#endif
+    if (state >= EL_PAD_BASE && state < EL_PAD_BASE + FV_N) {
+        unsigned number = state - EL_PAD_BASE + 1u;
+        s[0] = 'P'; s[1] = 'D'; s[2] = '0' + number / 10; s[3] = '0' + number % 10;
+    }
+#endif
 #ifdef HYB_MULTI
     if ((sx_edit == 1u && b == shadow) || (sx_o == 1u && b == shadow_o)) {   /* (the other part's too: HOME's rows;
                                           * 2: a RANDOMIZE roll, its own name) */
@@ -5859,6 +5959,12 @@ static uint8_t hold_o;                   /* (1.00) the other part's HOLD (part_e
                                           * one HOLD for both parts, hold_o kept equal to hold_on (hold_flip, MODE) and
                                           * not swapped */
 #endif
+#if FM1_BOARD_SMK37
+static uint8_t elite_outer_notes[10];   /* pitch plus one per physical key */
+static uint8_t elite_pending_vel[128];
+static uint32_t elite_wait_bits[4], elite_wait_w;
+static int elite_new_chord, elite_waiting;
+#endif
 static uint32_t hold_bits[4];            /* the notes HOLD keeps, a bit a note (hold_note) */
 #define hold_note(n) (hold_bits[(n) >> 5 & 3u] >> ((n) & 31u) & 1u)
 #define hold_set(n) (hold_bits[(n) >> 5 & 3u] |= 1u << ((n) & 31u))
@@ -5920,11 +6026,19 @@ static UI_LATE void key_send(uint32_t st, uint32_t note, uint32_t v)   /* a key'
 {
     midi_send_p(sq_parts_key(note) == 2u, st, note, v);
 }
-static UI_LATE void note_off_out(uint32_t note) { key_out(0x80u, note, 0); }   /* (its parts' sequencers run: it did not sound
+static UI_LATE void note_off_out(uint32_t note) {
+#if FM1_BOARD_SMK37
+    elite_pending_vel[note & 127u] = 0;
+#endif
+    key_out(0x80u, note, 0);
+}   /* (its parts' sequencers run: it did not sound
                                           * there, nothing to end) */
 #else
 static void note_off_out(uint32_t note)   /* (the sequencer runs: the keys' notes did not sound, nothing to end) */
 {
+#if FM1_BOARD_SMK37
+    elite_pending_vel[note & 127u] = 0;
+#endif
     if (sq.run && !fv_aud) return;
     ev_put(0x80u, note, 0);
     midi_send_ch(0x80u, note, 0);
@@ -5950,6 +6064,48 @@ static UI_LATE void key_note_on(uint32_t k, uint32_t note, uint32_t v)   /* key 
 #endif
     (void)k;
 }
+#if FM1_BOARD_SMK37
+/* Let the audio block consume an old note-off before retriggering its pitch.
+ * This also covers fast repeated chords that overlap in pitch. */
+static void elite_end_latched(uint32_t n)
+{
+    hold_clr(n);
+    note_off_out(n);
+    elite_wait_bits[n / 32] |= 1u << (n % 32);
+    elite_wait_w = ev_w;
+    elite_waiting = 1;
+}
+static void elite_flush_keys(void)
+{
+    if (!elite_waiting || (int32_t)(ev_r - elite_wait_w) < 0) return;
+    for (unsigned w = 0; w < 4; w++) {
+        for (uint32_t bits = elite_wait_bits[w]; bits; bits &= bits - 1u) {
+            unsigned n = 32 * w + (unsigned)__builtin_ctz(bits);
+            if (elite_pending_vel[n]) key_note_on(0, n, elite_pending_vel[n]);
+            elite_pending_vel[n] = 0;
+        }
+        elite_wait_bits[w] = 0;
+    }
+    elite_waiting = 0;
+}
+static int elite_latch_note(uint32_t note, uint32_t velocity)
+{
+    if (elite_replace && elite_new_chord) {
+        for (unsigned w = 0; w < 4; w++)
+            for (uint32_t bits = hold_bits[w]; bits; bits &= bits - 1u)
+                elite_end_latched(32 * w + (unsigned)__builtin_ctz(bits));
+    }
+    elite_new_chord = 0;
+    if (hold_note(note)) {
+        elite_end_latched(note);
+        if (!elite_replace) return 0;   /* STACK: tapping a latched pitch removes it */
+    }
+    if (elite_wait_bits[note / 32] & (1u << (note % 32)))
+        elite_pending_vel[note] = (uint8_t)velocity;
+    else key_note_on(0, note, velocity);
+    return 1;
+}
+#endif
 static UI_LATE void key_rs_run(void)     /* after input: the restarts waiting, once the audio interrupt took their
                                           * note-offs; a key let go meanwhile: none (its note-off went with the
                                           * restart; HOLD on: its note marked held, harmless, a strike sends an off) */
@@ -5977,6 +6133,16 @@ static UI_LATE void key_on(uint32_t k)   /* key k struck (input; 0.83: also a se
     if (v < 1u) v = 1u;
 #ifdef HYB_VELO
     ve_cal_key(k);                       /* (GLO > VELOCITY > CALIBRATE open: shown, learned from) */
+#endif
+#if FM1_BOARD_SMK37
+    if (hold_on && !fv_aud && note < 128u) {
+#ifdef HYB_MULTI
+        key_zone(k, note);
+        mute_hint(sq_parts_key(note));
+#endif
+        ui.held[k] = elite_latch_note(note, v) ? (uint8_t)note : KEY_NONE;
+        return;
+    }
 #endif
     if (note < 128u && hold_note(note) && !fv_aud) {   /* (held by HOLD: struck again, it restarts: its new note a
                                           * block later; 1.18C33: not the favorites editor's audition) */
@@ -6024,6 +6190,13 @@ static void all_notes_off(void)          /* the keys held and the notes HOLD kee
 {
     uint32_t k;
     if (SQ_RUNS) return;
+#if FM1_BOARD_SMK37
+    for (unsigned k = 0; k < 10; k++)
+        if (elite_outer_notes[k]) {
+            note_off_out(elite_outer_notes[k] - 1u);
+            elite_outer_notes[k] = 0;
+        }
+#endif
     key_rs = 0;                          /* (HOLD's restarts waiting: none sent; their note-offs went already) */
     for (k = 0; k < NKEYS; k++)
         if ((ui.keys >> k & 1u) && ui.held[k] != KEY_NONE) {
@@ -6736,7 +6909,7 @@ static const char *const GLO_TITLE[GP_N] = {"GLOBAL", "MIDI", "BLUETOOTH", "AUDI
 #endif
 static const char *const G_NAME[G_N] = {"", "TRANSPOSE", "MIDI", "BLUETOOTH", "AUDIO", "BACK", G_CH_NAME, "THRU",
                                         "MODE", "PANIC", "BLUETOOTH", "SEARCH", "FORGET", "AUTO CONNECT", "LATENCY",
-                                        "MIDI CC", "KEY LIGHTS", "ABOUT", APP_NAME " " HYB_VERSION HYB_RVTAG HYB_EDITION,
+                                        "MIDI CC", "KEY LIGHTS", "ABOUT", APP_NAME " " HYB_DISPLAY_VERSION HYB_RVTAG HYB_EDITION,
                                         "BY J0KERPACK", "KO-FI.COM/J0KERPACK", "DIAGNOSIS", "TRS IN", "SYNTH VOL", "CC 7", "IN PORTS", "OUT",
                                         "CLOCK", "USB", "TRS", "BLUETOOTH", G_OCH_NAME, "PORTS", "SOURCE", "DRUM KIT",
                                         "ENGINE", "AUTO SAVE", "REVERB",
@@ -8105,7 +8278,7 @@ static void glo_lcd(char *a, char *v)    /* the LCD strip in GLO: the page and t
         text_cat(a, GLO_TITLE[ui.gpage]);
         glo_val(g, v);
 #if !FM1B_BLE
-        if (g == G_VER) text_cat(v, HYB_VERSION HYB_RVTAG HYB_EDITION " ");   /* (the strip's room: "ABOUT" and the version) */
+        if (g == G_VER) text_cat(v, HYB_DISPLAY_VERSION HYB_RVTAG HYB_EDITION " ");   /* (the strip's room: "ABOUT" and the version) */
 #endif
 #ifdef HYB_RV_LEND
         if (g == G_VER) text_cat(v, bt_lent ? "BT>SHIM " : "BT ON ");   /* (1.14) Bluetooth's memory: lent to the
@@ -8256,8 +8429,8 @@ static void vl_item(uint32_t i, char *t, char *pre, uint32_t *fl)   /* a paramet
 #define KNOB_FAST 20.f                   /* from here the screen's knob follows the real one */
 static int32_t knob_steps(uint32_t k, int32_t e)
 {
-    static float speed[7], frac[7];      /* (K1..K4, ALGO; in PLAY mode SELECT and PRESET too: play_turn) */
-    static uint32_t last_t[7];
+    static float speed[8], frac[8];      /* (K1..K4, ALGO; in PLAY mode SELECT and PRESET too: play_turn) */
+    static uint32_t last_t[8];
     const float sync = 127.f * 360.f / (270.f * (float)KNOB_DETENTS);   /* values a detent, 1:1 */
     uint32_t now = plat_ms(), dt = now - last_t[k];
     float inst, a, x, g, d;
@@ -8793,7 +8966,7 @@ static UI_LATE void sv_write(void)               /* REC in the editor: the patch
     sx_edit = 0;                         /* (a SysEx single in the edit buffer: it is the slot's now) */
     set.patch = (uint16_t)p;
     set.patch8 = (uint8_t)old_of_patch(p);
-    set.pt_ok = PT_V2;
+    set.pt_ok = PT_CURRENT;
     if (sv_on()) sv_back();              /* (at the stop, 1.02: the view as it is) */
 #ifdef HYB_MULTI
     if (patch_o == p) mx_slot_other();   /* (the other part's slot written over: it takes what the slot holds now) */
@@ -8831,8 +9004,8 @@ static UI_LATE void sv_foot(char *l, char *r)   /* the foot strip: the user bank
 {
     const uint32_t b = ui.scur / UB_SLOTS;
     l[0] = r[0] = l[1] = r[1] = 0;
-    if (b > 0) l[0] = (char)(UB_L0 + b - 1u);
-    if (b + 1u < UB_BANKS) r[0] = (char)(UB_L0 + b + 1u);
+    if (b > 0) l[0] = ub_bank_letter(b - 1u);
+    if (b + 1u < UB_BANKS) r[0] = ub_bank_letter(b + 1u);
 }
 static UI_LATE void sv_item(uint32_t i, char *t, char *pre, uint32_t *fl)   /* the slot list's lines */
 {
@@ -9738,9 +9911,15 @@ static UI_LATE void fv_valid(void);
 static UI_LATE void fv_check(void);
 static UI_LATE void fe_turn(int32_t e);
 static UI_LATE void fe_bank(int32_t d);
-static UI_LATE void ps_go(uint32_t q)   /* PRESET: patch q loaded, the patch list up (PLIST_MS again) */
+static UI_LATE void ps_select(uint32_t q)   /* update selection, undo and screen before loading the sound */
 {
     uint32_t i;
+#if FM1_BOARD_SMK37
+    hold_on = 0;
+#ifdef HYB_MULTI
+    hold_o = 0;
+#endif
+#endif
     fv.sec = fv.ask = 0;                 /* (1.18C33: out of the favorites' section; fv_to puts it back) */
     if (ui.rp_park == EM_P(q) + 1u)      /* (the patch reset: as stored, its edits gone) */
         for (i = em_n; i--;)
@@ -9757,11 +9936,15 @@ static UI_LATE void ps_go(uint32_t q)   /* PRESET: patch q loaded, the patch lis
     ui.plist_new = 0;
     ui.plist_until = plat_ms() + PLIST_MS;
     set.patch = (uint16_t)q;
-    load_patch(set.patch);
     ui.last = -1;
     ui.edit_t = 0;
     ui.alt_t = plat_ms();                /* (the patch first) */
     ui.d_lcd = ui.d_rows = 1;
+}
+static UI_LATE void ps_go(uint32_t q)
+{
+    ps_select(q);
+    load_patch(q);
 }
 #define PS_AT (ui.ps_cur ? ui.ps_cur - 1u : set.patch)   /* (1.18C35) the patch list's cursor: a fast turn's place */
 #define ps_nb(d, to) ps_nb_from(fv.sec ? PATCH_INIT : set.patch, (d), (to))   /* (the favorites' section: as INIT) */
@@ -10040,10 +10223,18 @@ static UI_LATE int rp_home(void)         /* HOME: taken back (1 = asked) */
  * slot written over keeps it (the new patch, its name), a slot emptied (the bank organizer, a bank replaced) drops it
  * (fv_valid, as the list opens) */
 #define FV_OFF 3072u                     /* (LS_SLOTS * LS_REC: the launcher's sets before it) */
+#if FM1_BOARD_SMK37
+#define FV_FIRST PB_0
+#else
+#define FV_FIRST PU_0
+#endif
 #define FV_REC (4u + 2u * FV_N)          /* "F" "V" FV_V1 n, then n patch numbers (low byte first), zeros */
 #define FV_M0 0x46u
 #define FV_M1 0x56u
 #define FV_V1 1u                         /* (a later version keeps this much as it is: read as FV_V1, any version) */
+#if FM1_BOARD_SMK37
+_Static_assert(FV_OFF + FV_REC <= EL_HOLD_OFF && EL_HOLD_OFF < PLAT_STORE_MAX, "Elite latch preference");
+#endif
 #define FV_MOVE_MS 1000u
 #define FV_ASK_MS 4000u
 #ifdef LS_SLOTS
@@ -10081,9 +10272,17 @@ static UI_LATE void fv_load(void)        /* app_init: the favorites from the sto
     uint8_t r[FV_REC];
     uint32_t k, q;
     fv.n = 0;
-    if (plat_store_read(OBJ_LSET, FV_OFF, r, FV_REC) != (int)FV_REC || r[0] != FV_M0 || r[1] != FV_M1) return;
+    if (plat_store_read(OBJ_LSET, FV_OFF, r, FV_REC) != (int)FV_REC || r[0] != FV_M0 || r[1] != FV_M1) {
+#if FM1_BOARD_SMK37
+        /* Factory bank A: JP Bass MS on pad 1, KraftLd MS on pad 3. */
+        static const uint8_t slots[FV_N] = {7, 8, 1, 3, 4, 5, 6, 2, 9, 10, 11, 12, 13, 14, 15, 16};
+        for (k = 0; k < FV_N; ++k) fv.p[k] = PU_0 + slots[k];
+        fv.n = FV_N;
+#endif
+        return;
+    }
     for (k = 0; k < r[3] && k < FV_N; k++)
-        if ((q = (uint32_t)r[4u + 2u * k] | (uint32_t)r[5u + 2u * k] << 8) >= PU_0 && q < PATCH_INIT)
+        if ((q = (uint32_t)r[4u + 2u * k] | (uint32_t)r[5u + 2u * k] << 8) >= FV_FIRST && q < PATCH_INIT)
             fv.p[fv.n++] = (uint16_t)q;  /* (a slot's number; filled or not: fv_valid) */
 }
 static UI_LATE void fv_valid(void)       /* the favorites whose slot is empty now: dropped (written) */
@@ -10223,7 +10422,7 @@ static UI_LATE void fe_open(void)        /* EDIT FAVORITES: the editor, on the p
 {
     uint32_t q = set.patch;
     fv_valid();
-    if ((q < PU_0 || q >= PATCH_INIT) && ps_nb_from(PATCH_INIT, 1, &q) <= 0) {
+    if ((q < FV_FIRST || q >= PATCH_INIT) && ps_nb_from(PATCH_INIT, 1, &q) <= 0) {
         app_say("Favorites", "NO PATCHES");
         return;
     }
@@ -12780,7 +12979,11 @@ static UI_LATE void hold_flip(uint32_t keys)     /* HOLD on and off */
         hold_release();
 #endif
     }
+#if FM1_BOARD_SMK37
+    app_say(shadow[129] ? "ARP HOLD" : "DRONE", !hold_on ? "OFF" : elite_replace ? "REPLACE" : "STACK");
+#else
     say_on("Hold", hold_on);
+#endif
 }
 static UI_LATE void hold_toggle(uint32_t keys)   /* REC with no other meaning: HOLD, on HOME and in PLAY mode alone
                                           * (after 1.09: in the menus REC pressed on the way, one press too many after
@@ -13330,19 +13533,21 @@ static UI_LATE void ln_knob(uint32_t k, int32_t e)   /* K1..K4 on the launcher *
  * only by a LOAD */
 #define LS_ASK_MS 4000u
 #define LN_EDGE_MS 300u
-static UI_LATE int ls_v1(ls_rec_t *r)    /* a record of LS_V1 (or LS_V2) as one of LS_V2 (1.18C30: the init patch's
-                                          * number moved); 0: neither */
+static UI_LATE int ls_version_ok(uint8_t ver) { return ver == LS_V1 || ver == LS_V2 || ver == LS_CURRENT; }
+static UI_LATE int ls_v1(ls_rec_t *r)    /* normalize saved patch indices to the current version */
 {
     uint32_t q;
-    if (r->m0 != LS_M0 || r->m1 != LS_M1 || (r->ver != LS_V1 && r->ver != LS_V2)) return 0;
-    if (r->ver == LS_V1)
+    if (r->m0 != LS_M0 || r->m1 != LS_M1 || !ls_version_ok(r->ver)) return 0;
+    if (r->ver != LS_CURRENT)
         for (q = 0; q < 2u; q++) {
             const uint32_t i = (uint32_t)r->pt[q][0] | (uint32_t)r->pt[q][1] << 8;
-            const uint32_t j = i == OLD_PATCH_INIT ? PATCH_INIT : i > OLD_PATCH_INIT ? PATCH_N : i;   /* (past it: none,
-                                          * as a slot gone) */
+            uint32_t j = i == OLD_PATCH_INIT ? PATCH_INIT : i > OLD_PATCH_INIT ? PATCH_N : i;
+#if FM1_BOARD_SMK37
+            if (r->ver == LS_V2) j = elite_old_patch(i);
+#endif
             r->pt[q][0] = (uint8_t)j; r->pt[q][1] = (uint8_t)(j >> 8);
         }
-    r->ver = LS_V2;
+    r->ver = LS_CURRENT;
     return 1;
 }
 static UI_LATE int ls_read(uint32_t k, ls_rec_t *r)   /* slot k's record into r (1: a set) */
@@ -13357,7 +13562,7 @@ static UI_LATE uint32_t ls_full(void)    /* the slots filled (bits; read once: t
     lset.full = 0;
     for (k = 0; k < LS_SLOTS; k++)
         if (plat_store_read(OBJ_LSET, k * LS_REC, h, 3u) == 3 && h[0] == LS_M0 && h[1] == LS_M1
-            && (h[2] == LS_V1 || h[2] == LS_V2))
+            && ls_version_ok(h[2]))
             lset.full |= (uint16_t)(1u << k);
     lset.scan = 1;
     return lset.full;
@@ -13368,7 +13573,7 @@ static UI_LATE void ls_make(ls_rec_t *r) /* the launcher as it is now as a recor
     const uint32_t ia = ed_part ? patch_o : set.patch, ib = ed_part ? set.patch : patch_o;
     uint32_t k;
     for (k = 0; k < LS_REC; k++) ((uint8_t *)r)[k] = 0;
-    r->m0 = LS_M0; r->m1 = LS_M1; r->ver = LS_V2;
+    r->m0 = LS_M0; r->m1 = LS_M1; r->ver = LS_CURRENT;
     for (k = 0; k < sizeof set.ln; k++) ((uint8_t *)r->ln)[k] = ((const uint8_t *)set.ln)[k];
     r->vol[0] = pv_vol[0]; r->vol[1] = pv_vol[1];
     r->dlev = set.dr_lev;
@@ -13838,6 +14043,9 @@ static UI_LATE int lt_frame(uint32_t now, uint32_t act, uint32_t red, uint32_t l
 UI_LATE                                  /* (the USB build: after all the code, so the flash's code before the engine's
                                           * stays short enough for the RAM reverb's call into it, UI_LATE's note) */
 #endif
+#if FM1_BOARD_SMK37
+#include "elite_panel.c"
+#endif
 static void input(void)
 {
     uint32_t keys, btn = plat_buttons(), k, shift, kc;
@@ -13854,11 +14062,24 @@ static void input(void)
     }
     shift = (btn >> B_OCTDN & 1u) && (ui.btn >> B_OCTDN & 1u) && plat_ms() - ui.shift_t >= SHIFT_HOLD_MS && !ui.oc_pair;
     sr_mi_poll();                        /* (1.18C31: RECORD's MIDI notes in, as keys) */
-    for (kc = (keys ^ ui.keys) & ((1u << NKEYS) - 1u); kc; kc &= kc - 1u) {   /* key 0 is F3 (MIDI 53). P8: only the
+#if FM1_BOARD_SMK37
+    elite_panel();
+    elite_flush_keys();
+    uint32_t outer = plat_smk_outer_keys();
+    static uint32_t old_outer;
+    elite_new_chord = !(keys & ui.keys) && !(outer & old_outer);
+    elite_outer_up(old_outer & ~outer);
+#endif
+    for (kc = (keys ^ ui.keys) & ((1u << NKEYS) - 1u); kc;) {   /* key 0 is F3 (MIDI 53). P8: only the
                                           * keys that changed (every branch below needs a change of its key); ui.keys is
                                           * still read live: a handler (hold_flip) may set it to keys, which only ends
                                           * changes, never makes new ones */
-        const uint32_t kk = (uint32_t)__builtin_ctz(kc), bit = 1u << kk;
+        uint32_t changes = kc;
+#if FM1_BOARD_SMK37
+        if (kc & ~keys) changes = kc & ~keys;   /* finish the old chord before starting the next */
+#endif
+        const uint32_t kk = (uint32_t)__builtin_ctz(changes), bit = 1u << kk;
+        kc &= ~bit;
         k = kk;
         if (!((keys ^ ui.keys) & bit)) continue;
         if ((keys & bit) && !(ui.keys & bit) && shift) {   /* SHIFT: a key is a function, no note */
@@ -13870,7 +14091,11 @@ static void input(void)
 #ifdef HYB_MULTI
             if (k == KEY_EDA || k == KEY_EDB) part_edit(k == KEY_EDB);   /* (the part edited) */
 #endif
-        } else if ((keys & bit) && !(ui.keys & bit) && ui.view == V_SEQ) {   /* the sequencer's page: a step (RECORD:
+        } else if ((keys & bit) && !(ui.keys & bit) && ui.view == V_SEQ
+#if FM1_BOARD_SMK37
+                   && sqv.arec
+#endif
+                   ) {   /* the sequencer's page: a step (RECORD:
                                                      * a note) */
             ui.held[k] = KEY_NONE;
             if (sqv.arec) sq_rec_key(k, 1); else sq_key(k, 1);
@@ -13894,6 +14119,10 @@ static void input(void)
         else if (!(keys & bit) && (ui.keys & bit) && ui.view == V_DRUM)
             dr_key(k, 0);
     }
+#if FM1_BOARD_SMK37
+    elite_outer_down(outer & ~old_outer);
+    old_outer = outer;
+#endif
     for (kc = btn & ~ui.btn & ((1u << NB) - 1u); kc; kc &= kc - 1u) {   /* (P8: the buttons newly down only) */
         uint32_t bit, m;
         k = (uint32_t)__builtin_ctz(kc);
@@ -13903,6 +14132,15 @@ static void input(void)
         if (k != B_OCTDN && (btn >> B_OCTDN & 1u))
             ui.shift_used = 1;           /* (pressed with OCT- down: its release no octave) */
         if (pk.ask && k != B_REC && k != B_HOME) { pk.ask = 0; ui.d_lcd = 1; }   /* (1.18C33: the question taken back) */
+#if FM1_BOARD_SMK37
+        if (k == B_HOME && !shift) {
+            if (fv.ed) fv_home();
+            overlay_off();
+            qa_go(0);
+            ui.plist_until = 0;
+            continue;
+        }
+#endif
         if (k == B_HOME && pk_home()) continue;
         if (k == B_HOME && fv_home()) continue;   /* (1.18C33: the favorites editor left; a button that leaves
                                           * HOME leaves it too: fv_idle) */
@@ -14817,7 +15055,7 @@ static UI_LATE void bu_ext_off(void)     /* the end: the slots written have no e
     int st = 0;
     for (s = 0; s < UB_SLOTS; s++)
         if (bu_x[s >> 3] >> (s & 7u) & 1u) {
-            const uint32_t u = bu.bank * UB_SLOTS + s;
+            const uint32_t u = ub_wire_bank(bu.bank) * UB_SLOTS + s;
             if (shx_none(u, x) && ub_put(shx_obj(u), shx_off(u), x, SHX_REC) != 0) st = 1;
         }
     if (ub_flush() != 0) st = 1;         /* (all in the bank's ninth sector: one write, if any) */
@@ -14848,7 +15086,7 @@ static UI_LATE void bu_show(const char *b, uint32_t ms)   /* the strip: "Bank C"
 {
     ui.msg[0][0] = ui.msg[1][0] = 0;
     text_cat(ui.msg[0], "Bank C");
-    ui.msg[0][5] = (char)(UB_L0 + bu.bank);
+    ui.msg[0][5] = ub_bank_letter(ub_wire_bank(bu.bank));
     if (b) text_cat(ui.msg[1], b);
     else {
         bu_num(ui.msg[1], bu.got);
@@ -14875,7 +15113,7 @@ static UI_LATE void bu_end(uint32_t why)         /* the upload ends (why: 0 the 
         f[8] = (uint8_t)(bu.err ? 3u : why == 2u ? 2u : 0u);
         a[0] = v[0] = 0;
         text_cat(a, "Bank C:");
-        a[5] = (char)(UB_L0 + bu.bank);
+        a[5] = ub_bank_letter(ub_wire_bank(bu.bank));
         if (bu.err) text_cat(v, "FAILED");
         else { bu_num(v, bu.saved); text_cat(v, " saved"); }
         app_say(a, v);
@@ -14931,7 +15169,7 @@ static UI_LATE void sx_single(const uint8_t *p, uint32_t n)   /* p: 00 20 33 01 
             st = 1;                      /* (0x54: 00 + 20 + 33 + 01) */
     }
     if (!st && where) {
-        const uint32_t u = bu.bank * UB_SLOTS + pp;
+        const uint32_t u = ub_wire_bank(bu.bank) * UB_SLOTS + pp;
         for (k = 0; k < 256u; k++)
             ub_cache[k] = p[8u + k];
         if (!ub_cache[240]) ub_cache[240] = ' ';   /* (a name starting with 0 would read as an empty slot) */
@@ -14957,11 +15195,15 @@ static UI_LATE void px_names(uint32_t bank);
 static UI_LATE void bu_cmd(const uint8_t *a, uint32_t n)   /* the page's: a[0] the command */
 {
     if (a[0] == 0x01u)
+#if FM1_BOARD_SMK37
+        bu_send(0x41, 4, UB_BANKS + 1u, 0, 2);  /* optional count of readable banks, including factory B */
+#else
         bu_send(0x41, 4, 0, 0, 1);       /* (the version of this handshake: 2 with the dump 05 and the extension frame,
                                           * patchx.c; 3 (1.18C30) six user banks 0 .. 5, the dump's banks A, B as
                                           * PX_BANK_A, PX_BANK_B; 4 the patch manager's 06 clear and 07 names) */
+#endif
     else if (a[0] == 0x02u) {
-        if (n < 4u || a[1] >= UB_BANKS) { bu_send(0x42, 0x7Fu, 2, 0, 2); return; }
+        if (n < 4u || ub_wire_bank(a[1]) >= UB_BANKS) { bu_send(0x42, 0x7Fu, 2, 0, 2); return; }
         if (bu.on) {                     /* (armed again: what came is written) */
             ub_flush();
 #ifdef HYB_SHIMMER
@@ -14986,9 +15228,18 @@ static UI_LATE void bu_cmd(const uint8_t *a, uint32_t n)   /* the page's: a[0] t
     else if (a[0] == 0x07u && n >= 2u)
         px_names(a[1]);                  /* (a bank's names: patchx.c) */
 }
+#if FM1_BOARD_SMK37
+/* All waves come from the engine. The FM-1 upload regions hold stock data here. */
+static void uw_scan(void) {}
+static void uw_render(void) { uw_seen = uw_seq; }
+static const uint8_t *uw_get(int id) { (void)id; return 0; }
+static UI_LATE void bi_about(char *v) { v[0] = 0; }
+int app_splash(void) { return 0; }
+#else
 static UI_LATE void bi_cmd(const uint8_t *a, uint32_t n);
 #include "waves.c"                       /* the user wave bank (0.90): uw_*, its SysEx F0 7D 56 46 */
 #include "splash.c"                      /* the boot image (0.99): bi_*, app_splash, its SysEx F0 7D 56 46 20-22 */
+#endif
 #include "remote.c"                      /* the remote editor (0.98): re_*, its SysEx F0 7D 52 45 */
 #include "patchx.c"                      /* patches out and the extension frame (1.05): px_*, F0 7D 42 55 05, F0 7D 49 58 */
 UI_LATE int app_sysex(const uint8_t *p, uint32_t n)
@@ -15005,8 +15256,12 @@ UI_LATE int app_sysex(const uint8_t *p, uint32_t n)
         return 1;
     }
     if (n >= 4u && p[0] == 0x7Du && p[1] == 0x56u && p[2] == 0x46u) {
+#if FM1_BOARD_SMK37
+        return 0;                        /* unsupported, no successful upload acknowledgement */
+#else
         uw_cmd(p + 3, n - 3u);
         return 1;
+#endif
     }
     if (n >= 4u && p[0] == 0x7Du && p[1] == 0x42u && p[2] == 0x55u) {
         bu_cmd(p + 3, n - 3u);

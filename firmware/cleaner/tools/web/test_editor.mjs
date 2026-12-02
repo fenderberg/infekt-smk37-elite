@@ -16,7 +16,8 @@ import { createRequire } from "node:module";
 import { webcrypto } from "node:crypto";
 const { JSDOM, VirtualConsole } = createRequire(process.cwd() + "/")("jsdom");
 
-const [html] = process.argv.slice(2);
+const [html, variant] = process.argv.slice(2);
+const elite = variant === "--elite";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
 const check = (what, ok) => { console.log((ok ? "ok   " : "FAIL ") + what); if (!ok) bad++; };
@@ -25,7 +26,8 @@ async function until(f, ms, step = 20) { const end = Date.now() + ms; while (Dat
 const vc = new VirtualConsole();
 vc.on("jsdomError", (e) => { if (!/Not implemented/.test(e.message)) console.log("jsdom:", e.message); });
 let dev = null;
-const dom = new JSDOM(readFileSync(html, "utf8"), { runScripts: "dangerously", pretendToBeVisual: true, url: "http://localhost/infekt-fm1.html#editor",
+const url = elite ? "http://localhost/app.html?device=elite#install" : "http://localhost/infekt-fm1.html#editor";
+const dom = new JSDOM(readFileSync(html, "utf8"), { runScripts: "dangerously", pretendToBeVisual: true, url,
   virtualConsole: vc,
   beforeParse(w) {
     w.navigator.requestMIDIAccess = async () => dev.access;
@@ -42,6 +44,7 @@ const LEN = 256 + ED.shx.defs.length;
 // ---- the simulated FM-1: its identity, and the remote editor as remote.c has it ----
 class FakeFM1 {
   constructor({ multi = false, shim = true } = {}) {
+    this.identity = "FM-1_13009800";
     this.sent = []; this.out = []; this.dropped = 0; this.busy = false; this.multi = multi; this.shim = shim;
     this.input = { name: "InfeKt-FM1", state: "connected", connection: "closed", onmidimessage: null, open: async () => {}, close: async () => {} };
     this.output = { name: "InfeKt-FM1", state: "connected", connection: "closed", open: async () => {}, close: async () => {}, send: (m) => this.rx(Array.from(m)) };
@@ -73,7 +76,7 @@ class FakeFM1 {
   take(m) {
     const j = m.join();
     if (j === FW.HS_QUERY.join()) {
-      const t = [..."FM-1_13009800"].map((c) => c.charCodeAt(0));
+      const t = [...this.identity].map((c) => c.charCodeAt(0));
       this.tx([0xF0, ...FW.pack7([0, 0x59, 0x11, 0, 0, 0, ...t, ...new Array(28 - t.length).fill(0)]), 0xF7]);
       return;
     }
@@ -154,6 +157,22 @@ class FakeFM1 {
 }
 dev = new FakeFM1();
 const E = w.infekt.ed;
+if (elite) {
+  check("Elite mode opens the editor even with an installer hash",
+      !$("panel-editor").hidden && $("panel-install").hidden && $("tab-install").hidden && !$("tab-patches").hidden);
+  for (const id of ["FM-1_49111908", "SMK-37 Pro_49000006", "SMK-37 Elite_016"]) {
+    dev.identity = id;
+    check("Elite editor rejects " + id, !(await w.infekt.scan()) && !dev.frames(1).length);
+  }
+  dev.identity = "SMK-37 Elite_49000006";
+  $("e-connect").click();
+  check("Elite editor connects over USB and reads the patch", await until(() => E.live, 2500));
+  check("Elite editor leaves the FM-1 bank and wave protocols idle",
+      dev.sent.some(({ m }) => m[1] === 0x7d && m[2] === 0x52 && m[4] === 2) &&
+      !dev.sent.some(({ m }) => m[1] === 0x7d && m[2] !== 0x52));
+  d.defaultView.close();
+  process.exit(bad ? 1 : 0);
+}
 const same = () => { for (let k = 0; k < LEN; k++) if (E.buf[k] !== dev.b[k]) return k; return -1; };
 const knobOf = (b) => (E.ctl.get(b) || []).find((c) => c.knob);
 const lcd = () => [$("e-l1").textContent, $("e-l1r").textContent, $("e-l2").textContent, $("e-l2r").textContent, $("e-l3").textContent].join(" | ");

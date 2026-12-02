@@ -1,0 +1,3061 @@
+diff --git a/.github/workflows/flash-tests.yml b/.github/workflows/flash-tests.yml
+new file mode 100644
+index 0000000..896ae21
+--- /dev/null
++++ b/.github/workflows/flash-tests.yml
+@@ -0,0 +1,19 @@
++name: Flash driver tests
++on:
++  push:
++  pull_request:
++permissions:
++  contents: read
++jobs:
++  flash:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - name: Erase/program completion model
++        env:
++          CC: clang
++        run: tests/run_flash_wait_test.sh
++      - name: Write regions, the access gate and the wrappers
++        env:
++          CC: clang
++        run: tests/run_flash_tests.sh
+diff --git a/.github/workflows/usb-host.yml b/.github/workflows/usb-host.yml
+index b056663..20bfcc3 100644
+--- a/.github/workflows/usb-host.yml
++++ b/.github/workflows/usb-host.yml
+@@ -13,3 +13,5 @@ jobs:
+         env:
+           CC: clang
+         run: tests/run_usb_host_tests.sh
++      - name: Rescue tool's write policy
++        run: python3 tests/rescue_test.py
+diff --git a/README.md b/README.md
+index 5a7ee25..bf433b2 100644
+--- a/README.md
++++ b/README.md
+@@ -53,6 +53,7 @@ when they have been checked on a real unit.
+ | `loader/` | The update loader (builds as a RAM image; it includes `chip/usb.c`, `chip/ota.c` and `chip/libc.c`) |
+ | `boards/fm1/` | FM-1 wiring and drivers: LCD pins, key scan (with velocity and pressure from the keys, off by default: `fm1_input.h`), ADC channels, audio codec lines |
+ | `docs/EXPERIMENTAL.md` | Second core, expanded flash, USB host, clock: what is established and what is not |
++| `docs/FLASH.md` | Application write regions, flash API, interrupt preservation, CPU1 coordination and verification |
+ | `docs/CPU.md` | What the CPU has been seen to do: 64-bit multiplies among 16-bit loads leave a register a bit off; keep them out of line |
+ | `tools/` | Package builder (`fm1pkg.py`), USB-MIDI installer (`fm1_install.py`), `fm1_rescue` and `get_sdk.sh` (JieLi's SDK, fetched and checked by hash) |
+ | `examples/hwtest/` | Test firmware for a real FM-1: screen, knob, buttons, LEDs, USB serial. `hwtest.bin` is the safe image; `hwtest-exp.bin` adds the experimental parts |
+diff --git a/boards/fm1/fm1_input.h b/boards/fm1/fm1_input.h
+index c43e7a8..4ceabb5 100644
+--- a/boards/fm1/fm1_input.h
++++ b/boards/fm1/fm1_input.h
+@@ -166,6 +166,16 @@
+ #ifndef FM1_SR_LATCH_TRACE
+ #define FM1_SR_LATCH_TRACE() ((void)0)     /* input_test.c: the 595 latch */
+ #endif
++#ifndef FM1_SR_CLOCK_TRACE
++#define FM1_SR_CLOCK_TRACE(bit) ((void)0)  /* a host test: every bit clocked into the 595 chain */
++#endif
++/* FM1_SR_ONE 1: a tick whose next column's word is the chain's word moved on by one stage (columns 1 and 3..10: a
++ * walking zero) clocks one bit, not all 16 (the outputs change only at the latch, so they are the same); a dim pulse
++ * on such a tick is timed by TIMER4 with the column's keys handled inside it, not by the shift. A breath, and the
++ * ticks into columns 0 and 2, shift all 16 bits as before. 0: every tick shifts 16 bits (as before 2026-11-15) */
++#ifndef FM1_SR_ONE
++#define FM1_SR_ONE 1
++#endif
+ #define FM1_REST_FRAMES 900u      /* ~1 s still off the detent state: that is the detent (power-on) */
+ #define FM1_ENC_GO 20u            /* a 2-state jump from the detent goes on the way of a click this recent (~22 ms) */
+ #define FM1_NCOL 11u
+@@ -213,6 +223,9 @@ static uint8_t fm1_led_mid[FM1_NCOL];      /* a steady mid level (see top): lit
+ #ifndef FM1_INPUT_LED_OK
+ #define FM1_INPUT_LED_OK(col, rowbit) 1
+ #endif
++#ifndef FM1_AN_BATT_N
++#define FM1_AN_BATT_N 32u                  /* the battery in the pot's slot once in this many (~70 ms at 2.2 ms a slot; <= 32) */
++#endif
+ static volatile struct {
+     uint16_t con;                /* the conversion's clock / start delay (FM1_ADC_CON); 0 = analog off */
+     uint8_t drive;               /* a held key read with its row driven (FM1_INPUT_DRIVE) */
+@@ -222,6 +235,9 @@ static volatile struct {
+     uint8_t probing;             /* the pending conversion is the probe (PA10 / PA6 released at the take) */
+     uint8_t phase;               /* frame phase: 0 PA7, 1 PA8, 2 the probe */
+     uint16_t master;             /* the MASTER pot, 0..1023 */
++    uint16_t batt;               /* the battery's divider (ADC ch3, bits 0..9), read in the pot's slot every
++                                  * FM1_AN_BATT_N-th time (the main loop cannot read it while the analog rows own
++                                  * the converter); bits 10..14 the pot's slots since, bit 15 its conversion pending */
+     uint16_t timeouts;           /* conversions not done after a tick (the clock too slow) */
+ } fm1_an;
+ 
+@@ -256,6 +272,7 @@ static void fm1__sr_bits(uint32_t w, uint32_t i0, uint32_t i1)
+     /* read-modify-write per edge on purpose: write-only edges were too short for the
+      * 595 on the board and latched the neighbouring column (LEDs and keys copied one column over) */
+     for (i = i0; i < i1; i++) {
++        FM1_SR_CLOCK_TRACE((w >> (15u - i)) & 1u);
+         if (w & (0x8000u >> i))
+             FM1_PR(FM1_PA, FM1_OUT) |= 1u << 4;
+         else
+@@ -270,10 +287,14 @@ static void fm1__sr_latch(void)
+     FM1_PR(FM1_PA, FM1_OUT) |= 1u << 1;
+     FM1_PR(FM1_PA, FM1_OUT) &= ~(1u << 1);
+ }
++static uint16_t fm1__sr_w;                         /* the word in the 595 chain (FM1_SR_ONE) */
++static uint8_t fm1__sr_ok;                         /* fm1__sr_w is known */
+ static void fm1__sr_word(uint32_t w)
+ {
+     fm1__sr_bits(w, 0, 16u);
+     fm1__sr_latch();
++    fm1__sr_w = (uint16_t)w;
++    fm1__sr_ok = 1;
+ }
+ 
+ static uint32_t fm1__rows(void)
+@@ -488,6 +509,8 @@ static void fm1__an_take(void)
+             FM1_INPUT_PROBE(fm1_an.col, fm1_an.rowbit, v, (fm1_in.raw[fm1_an.col] >> fm1_an.rowbit) & 1u);
+         else if (fm1_an.rowbit)
+             FM1_INPUT_ANALOG(fm1_an.col, fm1_an.rowbit, v, driven);
++        else if (fm1_an.batt & 0x8000u)
++            fm1_an.batt = (uint16_t)(v & 0x3FFu);
+         else
+             fm1_an.master = (uint16_t)v;
+     } else {
+@@ -514,8 +537,16 @@ static void fm1__an_start(uint32_t n, uint32_t lit)
+         fm1_an.pend = 1;
+         return;
+     }
+-    if (fm1_an.phase && n == 0u) {                 /* the pot's slot */
+-        ch = FM1_ADC_MASTER;
++    fm1_an.batt &= 0x7FFFu;
++    if (fm1_an.phase && n == 0u) {                 /* the pot's slot (every FM1_AN_BATT_N-th: the battery's) */
++        const uint32_t b = fm1_an.batt, k = (b >> 10 & 31u) + 1u;
++        if (k >= FM1_AN_BATT_N) {
++            fm1_an.batt = (uint16_t)((b & 0x3FFu) | 0x8000u);
++            ch = FM1_ADC_BATT;
++        } else {
++            fm1_an.batt = (uint16_t)((b & 0x3FFu) | k << 10);
++            ch = FM1_ADC_MASTER;
++        }
+         rowbit = 0;
+     } else {
+         ch = fm1_an.phase ? FM1_ADC_ROW_PA8 : FM1_ADC_ROW_PA7;
+@@ -654,12 +685,88 @@ static int fm1_led_anim_on(void) { return fm1__an_f != 0u; }
+ static void fm1_led_idle_start(uint32_t glow) { fm1__anim_begin(glow, 1); }
+ static int fm1_led_idle_on(void) { return fm1__an_f != 0u && fm1__an_idle; }
+ static void fm1_led_anim_stop(void) { fm1__an_f = 0; }   /* (the LEDs as the last frame left them: the UI writes them) */
++/* (local led-fade) a fade group: some LEDs at one common level between dark and lit, set from the main loop
++ * (fm1_led_fade_set): the glow on g of the frames, lit on s of them (/65536 each, a first order sigma-delta each: the
++ * frames as evenly spread as can be; lit LEDs keep the glow under them). Under the glow (G, ~3 % of lit) g = B / G and
++ * s = 0, over it g = 1 and s = (B - G) / (1 - G). Once a frame, in the tick that latched column 0 (as the sweep), the
++ * group's bits are ORed into fm1_led / fm1_led_dim over the main loop's own picture (fm1__fd.lit / .dim: plat
++ * writes those while the group is on), each only on a frame whose choice for it changed or whose picture did (one
++ * of the two on most frames: the other's choice is steady over the glow, lit never under it); column 0 takes a
++ * frame's choice one frame late. Off (fm1__fd.on 0): one byte tested a frame, the arrays as the main loop wrote them.
++ * Nothing in the ticks themselves: their code as before */
++static struct {
++    uint32_t s, g;                                 /* lit, the glow: /65536 of the frames */
++    uint16_t al, ag;                               /* their sigma-deltas */
++    volatile uint8_t on, nw;                       /* on; the picture or the group changed (main loop) */
++    uint8_t was;                                   /* the last frame's choice: bit 0 lit, bit 1 the glow; 4 none yet */
++    uint8_t k[FM1_NCOL];                           /* the group */
++    uint8_t lit[FM1_NCOL], dim[FM1_NCOL];          /* the main loop's picture under it (plat writes these while on) */
++} fm1__fd __attribute__((section(".bss.fm1_fade")));   /* (one object in a section of its own: the compiler's merging
++                                                        * of the other globals stays as it was) */
++static __attribute__((noinline)) void fm1__fade_frame(void)
++{
++    uint32_t c, a, w;
++    a = fm1__fd.al + fm1__fd.s;
++    w = a >> 16;                                   /* (s 65536: every frame) */
++    fm1__fd.al = (uint16_t)a;
++    a = fm1__fd.ag + fm1__fd.g;
++    w |= (a >> 16) << 1;
++    fm1__fd.ag = (uint16_t)a;
++    a = fm1__fd.nw ? 3u : w ^ fm1__fd.was;         /* (which of the two to write) */
++    if (!a)
++        return;
++    fm1__fd.was = (uint8_t)w;
++    fm1__fd.nw = 0;
++    if (a & 1u)
++        for (c = 0; c < FM1_NCOL; c++)
++            fm1_led[c] = (uint8_t)(fm1__fd.lit[c] | (w & 1u ? fm1__fd.k[c] : 0u));
++    if (a & 2u)
++        for (c = 0; c < FM1_NCOL; c++)
++            fm1_led_dim[c] = (uint8_t)(fm1__fd.dim[c] | (w & 2u ? fm1__fd.k[c] : 0u));
++}
++/* the group's LEDs (grp, packed rows a column, as fm1_led; 0 or none: off) at B /65536 of lit (main loop, any time; G the
++ * glow's share, /65536). On: fm1__fd.lit / .dim are the picture under it (the caller writes them, then sets
++ * fm1__fd.nw); off: fm1_led / fm1_led_dim back to that picture */
++static void fm1_led_fade_set(const uint8_t *grp, uint32_t b, uint32_t G)
++{
++    uint32_t c, any = 0;
++    if (b)
++        for (c = 0; c < FM1_NCOL; c++)
++            any |= grp[c];
++    if (!any) {
++        if (fm1__fd.on) {
++            fm1__fd.on = 0;                        /* (the scan's frame runs whole before or after this) */
++            for (c = 0; c < FM1_NCOL; c++) {
++                fm1_led[c] = fm1__fd.lit[c];
++                fm1_led_dim[c] = fm1__fd.dim[c];
++            }
++        }
++        return;
++    }
++    if (b > 65536u)
++        b = 65536u;
++    fm1__fd.g = b >= G ? 65536u : b * 65536u / G;
++    fm1__fd.s = b > G ? (b - G) * 65536u / (65536u - G) : 0u;
++    for (c = 0; c < FM1_NCOL; c++)
++        fm1__fd.k[c] = grp[c];
++    if (!fm1__fd.on) {
++        for (c = 0; c < FM1_NCOL; c++) {
++            fm1__fd.lit[c] = fm1_led[c];
++            fm1__fd.dim[c] = fm1_led_dim[c];
++        }
++        fm1__fd.al = fm1__fd.ag = 32768u;
++        fm1__fd.was = 4;
++        fm1__fd.on = 1;
++    }
++    fm1__fd.nw = 1;
++}
+ static void fm1_input_tick(void)
+ {
+     uint32_t p = fm1__tick_col, n = p + 1u == FM1_NCOL ? 0u : p + 1u;
+     uint32_t t0 = fm1_ticks(), g = t0 - fm1_in_stat.last, b = 0;
+     uint32_t w = 0xFFFFu ^ (1u << n) ^ (n < 2u ? 1u << (11u + n) : 0u), lit, dim = 0, k = fm1__dim_k;
+-    uint32_t br = 0, kb = 0;
++    uint32_t br = 0, kb = 0, one = 0, keys = 0;
++    (void)one;
+     if (fm1_an.pend)                               /* the conversion started last tick, on column p */
+         fm1__an_take();
+     fm1__led_lines(0);
+@@ -688,8 +795,28 @@ static void fm1_input_tick(void)
+             br = kb ? fm1_led_breath[p] & ~(lit | dim) : 0u;
+         }
+     }
++#if FM1_SR_ONE
++    one = fm1__sr_ok && ((uint32_t)fm1__sr_w << 1 | (w & 1u)) == (w | 0x10000u);   /* (bit 15 is 1 in every word) */
++    if ((dim | br) && one && !fm1__br_on) {        /* the dim pulse of column p, timed; its keys inside it */
++        uint32_t t1, d, T = fm1__dim_t;
++        t1 = fm1_ticks();                          /* (before the write, as below) */
++        fm1__led_lines(lit | dim);
++        fm1__keys(p);
++        keys = 1;
++        do
++            d = fm1_ticks() - t1;
++        while (d < T);
++        fm1__led_lines(0);
++        fm1_in_stat.dim_n++;
++        fm1_in_stat.dim_sum += d;
++        k = 15u;                                   /* (the one bit below) */
++    } else
++#endif
+     if (dim | br) {                                /* the dim pulse of column p: over the first k bits */
+         uint32_t t1, d, T = fm1__dim_t;
++#if FM1_SR_ONE
++        one = 0;                                   /* (the pulse spans the first k bits of the 16) */
++#endif
+         t1 = fm1_ticks();                          /* (before the write: d spans one write and the bits) */
+         fm1__led_lines(lit | dim | br);
+         if (fm1__br_on) {                          /* (every pulse while any LED breathes: the same width) */
+@@ -707,10 +834,14 @@ static void fm1_input_tick(void)
+         fm1_in_stat.dim_n++;
+         fm1_in_stat.dim_sum += d;
+     } else {
+-        k = 0;
++        k = one ? 15u : 0u;                        /* (FM1_SR_ONE: only the last bit) */
+     }
+     fm1__sr_bits(w, k, 16u);
+     fm1__sr_latch();                               /* column n, the lines dark */
++#if FM1_SR_ONE
++    fm1__sr_w = (uint16_t)w;
++    fm1__sr_ok = 1;
++#endif
+     if (n == 0u) {                                 /* (a new frame: the mid level's turn, before column 0 lights) */
+         fm1__mid_ph = (uint8_t)(fm1__mid_ph + 1u >= fm1__mid_n ? 0u : fm1__mid_ph + 1u);
+         fm1_an.phase = (uint8_t)(fm1_an.phase + 1u >= 2u + (fm1_an.probe != 0u) ? 0u : fm1_an.phase + 1u);   /* the rows' turn */
+@@ -720,11 +851,14 @@ static void fm1_input_tick(void)
+     else
+         fm1__led_lines(FM1__LIT(n));
+     fm1__tick_col = (uint8_t)n;
+-    fm1__keys(p);                                  /* its keys now: no wait for the frame's end */
++    if (!keys)
++        fm1__keys(p);                              /* its keys now: no wait for the frame's end */
+     if (n == 0u) {
+         fm1__frame();
+         if (fm1__an_f)                             /* the power-on sweep: the next frame's picture */
+             fm1__anim_frame();
++        if (fm1__fd.on)                            /* (local led-fade) the fade group's choice for the next frame */
++            fm1__fade_frame();
+     }
+     g = fm1_ticks() - t0;
+     fm1_in_stat.cost_sum += g;
+diff --git a/chip/fm1_cpu1.h b/chip/fm1_cpu1.h
+index 245bfb4..7e3c55e 100644
+--- a/chip/fm1_cpu1.h
++++ b/chip/fm1_cpu1.h
+@@ -19,7 +19,8 @@
+  * (fm1_cpu1_wait). One job at a time, a single writer for each word, csync around each (the cores share the
+  * caches): CPU0's words, then CPU1's on a cache line of their own. CPU1's loop is in RAM (.c1_text, copied at
+  * boot), so an idle CPU1 never fetches from the flash; the job itself runs from the flash, so CPU0 turns the flash
+- * off only with no job outstanding (the render waits for its job before it returns: never off under it).
++ * off only with no job outstanding. The RAM loop acknowledges idle to the flash driver; dispatch revokes
++ * that permission before publishing a job. Flash entry points refuse a busy or unknown CPU1.
+  *
+  * Units that cannot run it (keremimo/melodee#17, charlesvestal/fm1-x0x#10; measured by Jangada,
+  * github.com/zednaked/jangada): on some FM-1s CPU1 now and then reads shared RAM wrong (0x00200000 where it holds
+@@ -48,10 +49,17 @@
+ #pragma once
+ #include <stdint.h>
+ #include "fm1_cc.h"
++#if defined(FM1_FLASH_GATE_CPU1) && !FM1_FLASH_GATE_CPU1
++#error "fm1_cpu1.h: the flash gate (fm1_flash_access.h) was built without FM1_CPU1: define FM1_CPU1 1 before the first BSP header"
++#endif
++#ifndef FM1_CPU1
++#define FM1_CPU1 1                                /* (fm1_irq.h and the flash gate check it) */
++#endif
+ #include "fm1_time.h"
+ #include "fm1_irq.h"
+ #include "fm1_guard.h"
+ #include "fm1_cpu1_stop.h"
++#include "fm1_flash_access.h"
+ #include "fm1_sys.h"
+ 
+ #ifndef FM1_CPU1_FALLBACK
+@@ -131,6 +139,8 @@ void __attribute__((section(".c1_text"), noreturn, used)) fm1_cpu1_main(void)
+     FM1_C1_EMU_CON = (FM1_C1_EMU_CON & ~((1u << 2) | (0x1Fu << 16))) | (1u << 3);
+     done = fm1_cpu1_mb.complete;
+     FM1_CPU1_SYNC();
++    fm1_flash_cpu1_idle = 1;
++    FM1_CPU1_SYNC();
+     fm1_cpu1_mb.ready = 1;
+     FM1_CPU1_SYNC();
+     for (;;) {
+@@ -146,6 +156,8 @@ void __attribute__((section(".c1_text"), noreturn, used)) fm1_cpu1_main(void)
+                 fm1_cpu1_mb.jobs++;
+                 done = request;
+                 FM1_CPU1_SYNC();
++                fm1_flash_cpu1_idle = 1;
++                FM1_CPU1_SYNC();
+                 fm1_cpu1_mb.complete = request;
+                 FM1_CPU1_SYNC();
+                 continue;
+@@ -205,6 +217,7 @@ static int fm1_cpu1_start(void)
+     }
+     for (i = 0; i < FM1_CPU1_USTACK_WORDS; i++)
+         fm1_cpu1_ustack[i] = FM1_CPU1_MARK;
++    fm1_flash_cpu1_idle = 0;
+     fm1_cpu1_mb.ready = 0;
+     fm1_cpu1_mb.request = 0;
+     fm1_cpu1_mb.complete = 0;
+@@ -271,6 +284,8 @@ static inline int fm1_cpu1_run(fm1_cpu1_fn fn, uint32_t arg)
+     if (!fm1_cpu1_on || (request = fm1_cpu1_mb.request) != fm1_cpu1_mb.complete)
+         return 0;
+     request++;
++    fm1_flash_cpu1_idle = 0;
++    FM1_CPU1_SYNC();
+     fm1_cpu1_mb.fn = fn;
+     fm1_cpu1_mb.arg = arg;
+     fm1_cpu1_mb.check = FM1_CPU1_CHECK(fn, arg, request);
+diff --git a/chip/fm1_cpu1_stop.h b/chip/fm1_cpu1_stop.h
+index 9bd5570..b9cadc6 100644
+--- a/chip/fm1_cpu1_stop.h
++++ b/chip/fm1_cpu1_stop.h
+@@ -6,11 +6,13 @@
+ /* Hold the second core (CPU1), safely. Holding it can abort a bus access it has outstanding, and that raises a
+  * delayed bus-invalid flag on CPU0: the bus traps are masked, CPU1 held (C1_CON 0x1EEE004: bit 1 set, then bit 3
+  * cleared), the flag given time to arrive and cleared, then the debug enables and the write lock put back.
+- * Registers only: also first thing at a start, before the RAM is set up (a reset that left CPU1 running), and on
+- * the way to a reset or an update. Harmless when CPU1 never ran. */
++ * Registers, and the flash gate's idle word (fm1_flash_access.h: a held CPU1 is no longer idle in its RAM loop; a
++ * word in .bss, so harmless before the RAM is set up): also first thing at a start (a reset that left CPU1
++ * running), and on the way to a reset or an update. Harmless when CPU1 never ran. */
+ #pragma once
+ #include <stdint.h>
+ #include "fm1_cc.h"
++#include "fm1_flash_access.h"
+ 
+ FM1_INLINE void fm1_cpu1_stop(void)
+ {
+@@ -32,5 +34,6 @@ FM1_INLINE void fm1_cpu1_stop(void)
+     *(volatile uint32_t *)0x1EEE340u = en;
+     if (locked && (*(volatile uint32_t *)0x1EEE240u & 1u))
+         *(volatile uint32_t *)0x1EEE240u = 0xE7u;
++    fm1_flash_cpu1_idle = 0;
+     __asm__ volatile("csync" ::: "memory");
+ }
+diff --git a/chip/fm1_flash.h b/chip/fm1_flash.h
+index c185578..2e596ca 100644
+--- a/chip/fm1_flash.h
++++ b/chip/fm1_flash.h
+@@ -1,20 +1,32 @@
+ /* SPDX-License-Identifier: MPL-2.0
+  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio): configurable policy and access guards
++ * Copyright (c) 2026 Julius Vitkauskas (busy-safe completion)
+  * Written against the public JieLi AC79 SDK (Apache-2.0); see NOTICE. */
+-/* FM-1 SPI NOR at runtime: erase / program / read. Used only when
+- * FELUCCA_FLASH is 1.
++/* FM-1 SPI NOR at runtime: erase / program / read.
+  *
+  * Everything that executes while the SFC (XIP) is switched off lives in
+  * .ram_text and touches only SFRs, the stack and RAM buffers: no .rodata, no
+  * libcalls, no XIP-resident helpers. Call the fl_*_ram() entry points with
+- * interrupts disabled. Same sequence as the AC79 SDK flash driver
++ * interrupts disabled; fl_enter also checks CPU0/CPU1 access before disabling XIP.
++ * Use the fl_* wrappers below from normal code. Configure capacity and write
++ * regions before inclusion (fm1_flash_policy.h); see docs/FLASH.md. Same sequence as the AC79 SDK flash driver
+  * (cpu.a/vm_sfc.c.o: enter_spi_code, norflash_erase, norflash_wait_ok, exit_spi_code).
++ *
++ * An erase or program never returns to XIP while the part still reports BUSY
++ * (fl_wait_issued, fm1_flash_wait.h): it polls past the normal bound and, if the
++ * part is still busy at the extended bound, resets the part and then the chip,
++ * from RAM.
+  */
+ #pragma once
+ #include <stdint.h>
+ #include "fm1_xip.h"
++#include "fm1_flash_policy.h"
++#include "fm1_flash_access.h"
+ 
++#ifndef RAMFN
+ #define RAMFN  __attribute__((section(".ram_text"), noinline, used))
++#endif
+ #define RAMINL static inline __attribute__((always_inline))
+ 
+ /* XIP (0x02xxxxxx) -> RAM (0x01C0xxxx) is beyond the 23-bit call range:
+@@ -22,9 +34,17 @@
+ static inline void *fl_far(void *p) { void *volatile q = p; return q; }
+ #define FL_FAR(fn) ((__typeof__(&fn))fl_far((void *)&fn))
+ 
++#ifndef REG32
+ #define REG32(a) (*(volatile uint32_t *)(a))
++#endif
++#ifndef FM1_FLASH_REG8
++#define FM1_FLASH_REG8(a) (*(volatile uint8_t *)(a))
++#endif
++#ifndef FM1_FLASH_FLUSHINV
++#define FM1_FLASH_FLUSHINV(a) __asm__ volatile("flushinv [%0]" :: "r"(a) : "memory")
++#endif
+ #define SFC_CON         REG32(0x40200u)            /* bit31 busy; [11:8] read mode */
+-#define SFCENC_CON      (*(volatile uint8_t *)0x40300u)  /* b0 decrypt, b1 plain window */
++#define SFCENC_CON      FM1_FLASH_REG8(0x40300u)        /* b0 decrypt, b1 plain window */
+ #define SFCENC_UNENC_H  REG32(0x40308u)            /* WO, XIP (CPU) address */
+ #define SFCENC_UNENC_L  REG32(0x4030Cu)            /* WO, XIP (CPU) address */
+ #define SPI0_CON        REG32(0x11C00u)            /* b15 PND, b14 PCLR, b12 DIR=rx */
+@@ -36,39 +56,9 @@ static inline void *fl_far(void *p) { void *volatile q = p; return q; }
+ #define T4_CNT          REG32(0x10804u)            /* TIMER4, 24 MHz free-running */
+ 
+ #define FL_XIP(off)     FM1_XIP(off)              /* fm1_xip.h */
+-#define FL_DATA_LO      0x00097000u                /* Felucca main store */
+-#define FL_DATA_HI      0x000E0000u
+-#define FL_GLOB_LO      0x000FC000u                /* Felucca superblock / globals */
+-#define FL_GLOB_HI      0x000FF000u
+-#define FL_OTA_LO       0x000E0000u                /* M-UPGRADE loader staging, ota.c */
+-#define FL_OTA_HI       0x000E5000u
+-#define FL_AUTO_LO      0x000E5000u                /* 1.2: the autosave (storage.c OBJ_AUTOSAVE), A/B, just above */
+-#define FL_AUTO_HI      0x000E7000u                /* the OTA staging; 0xE7000 stays free */
+-/* [off, off + n) inside [lo, hi), without wrapping: off + n can overflow, and
+- * the 1 MiB part ignores the high address bits, so a wrapped range lands low. */
+-#define FL_IN(off, n, lo, hi) ((uint32_t)(off) >= (lo) && (uint32_t)(off) <= (hi) && \
+-                               (uint32_t)(n) <= (hi) - (uint32_t)(off))
+-/* Felucca's own store (projects, user samples; settings; the autosave) */
+-#define FL_STORE_OK(off, n) (FL_IN(off, n, FL_DATA_LO, FL_DATA_HI) || FL_IN(off, n, FL_GLOB_LO, FL_GLOB_HI) || \
+-                             FL_IN(off, n, FL_AUTO_LO, FL_AUTO_HI))
+-/* More flash for a firmware's own data, outside the store: between the app area (the loader writes only below
+- * 0x93000) and the store, and from above the autosave up to the globals. The update loader clears an update
+- * record it finds at a 4 KiB boundary - 256 here (ldr_core.c: "AT" at bytes 6..7 and a valid CRC), so a firmware
+- * keeps bytes 0xF00..0xF07 of each of these sectors erased (or anything but a record) */
+-#define FL_XDATA0_LO    0x00093000u
+-#define FL_XDATA0_HI    0x00097000u
+-#define FL_XDATA1_LO    0x000E7000u
+-#define FL_XDATA1_HI    0x000FC000u
+-#define FL_XDATA_OK(off, n) (FL_IN(off, n, FL_XDATA0_LO, FL_XDATA0_HI) || FL_IN(off, n, FL_XDATA1_LO, FL_XDATA1_HI))
+-/* Where the RAM driver may erase / program. The app build allows only its own
+- * data regions; the update loader (firmware/loader) defines its own window. */
+-#ifndef FL_RANGE_OK
+-#define FL_RANGE_OK(off, n) (FL_STORE_OK(off, n) || FL_XDATA_OK(off, n) || FL_IN(off, n, FL_OTA_LO, FL_OTA_HI))
+-#endif
+-
+ typedef struct { uint32_t sfc_con, spi_con; } fl_saved_t;
+ 
+-RAMINL void fl_csync(void) { __asm__ volatile("csync" ::: "memory"); }
++RAMINL void fl_csync(void) { FM1_FLASH_SYNC(); }
+ RAMINL void fl_cache_idle(void) { while (!(CACHE_CON & 0x4000u)) ; }
+ RAMINL void fl_delay(uint32_t n) { volatile uint32_t i = n; while (i--) ; }
+ 
+@@ -109,12 +99,13 @@ RAMINL void fl_wren(void) { fl_cs(0); fl_tx(0x06); fl_cs(1); }
+ RAMINL int fl_enter(fl_saved_t *s)
+ {
+     uint32_t mode;
++    if (!fm1_flash_access_ok()) return FL_ERR_BUSY;
+     fl_cache_idle();
+     s->sfc_con = SFC_CON;
+     s->spi_con = SPI0_CON;
+     mode = (s->sfc_con >> 8) & 0xFu;
+     if (mode == 6u || mode == 7u)                 /* continuous-read XIP: not handled here */
+-        return -1;
++        return FL_ERR_MODE;
+     fl_csync();
+     while ((int32_t)SFC_CON < 0) ;                /* SFC idle */
+     SFC_CON = 0;                                  /* XIP OFF from here on */
+@@ -135,11 +126,14 @@ RAMINL void fl_exit(const fl_saved_t *s)
+ }
+ RAMINL void fl_inval(uint32_t off, uint32_t len)
+ {
+-    uint32_t a = FL_XIP(off) & ~31u, e = FL_XIP(off) + len;
++    uint32_t a, e;
++    if (off >= FM1_FLASH_XIP_SIZE) return;
++    if (len > FM1_FLASH_XIP_SIZE - off) len = FM1_FLASH_XIP_SIZE - off;
++    a = FL_XIP(off) & ~31u; e = FL_XIP(off) + len;
+     fl_cache_idle();
+     for (; a < e; a += 32u) {
+         fl_csync();
+-        __asm__ volatile("flushinv [%0]" :: "r"(a) : "memory");
++        FM1_FLASH_FLUSHINV(a);
+         fl_csync();
+         fl_cache_idle();
+     }
+@@ -153,6 +147,25 @@ RAMINL int fl_wait_ready(uint32_t max_us, uint32_t *took_us)
+         if (dt > max_us) { *took_us = dt; return -4; }
+     }
+ }
++/* A part still busy at the extended bound (fl_wait_issued): end the operation in the part itself (Enable Reset 0x66,
++ * Reset 0x99; the Puya P25Q80 has both), so the boot ROM finds it idle, give it its reset recovery (tRST, up to 12 ms
++ * after an interrupted erase on common NOR parts; 20 ms here), then reset the chip (PWR_CON core reset, as fm1_irq.h's
++ * fault-in-fault). All from RAM, with XIP still off: never back to XIP. */
++RAMINL void fl_reset_busy(void)
++{
++    uint32_t t0;
++    volatile uint8_t cmd = 0x66;                  /* (a loop, not unrolled: fl_wait_issued is inlined twice) */
++    for (;;) {
++        fl_cs(0); fl_tx(cmd); fl_cs(1);
++        if (cmd == 0x99) break;
++        cmd = 0x99;
++    }
++    t0 = T4_CNT;
++    while (T4_CNT - t0 < 24u * 20000u) ;
++    REG32(0x10000u) |= 1u << 4;
++    for (;;) ;
++}
++#include "fm1_flash_wait.h"                       /* fl_wait_issued: shared with the host model (tests/) */
+ 
+ /* ---- entry points: IRQs OFF, args/buffers in RAM ---- */
+ 
+@@ -174,7 +187,8 @@ static RAMFN uint32_t fl_jedec_ram(void)                 /* expect 0x856014 */
+ static RAMFN int fl_uid_ram(uint8_t *dst)
+ {
+     fl_saved_t s; uint32_t i;
+-    if (fl_enter(&s)) return -2;
++    if (!FL_RAM_OK(dst, 16u)) return FL_ERR_BUFFER;
++    { int rc = fl_enter(&s); if (rc) return rc; }
+     fl_cs(0);
+     for (i = 0; i < 5u; i++) fl_tx(i ? 0 : 0x4B);
+     for (i = 0; i < 16u; i++) dst[i] = fl_rx();
+@@ -196,15 +210,17 @@ static RAMFN uint32_t fl_status_ram(void)                /* SR1 | SR2 << 8 */
+ static RAMFN int fl_erase4k_ram(uint32_t off, uint32_t *took_us)
+ {
+     fl_saved_t s; int rc;
+-    if (!FL_RANGE_OK(off, 0x1000u) || (off & 0xFFFu))
+-        return -1;
+-    if (fl_enter(&s)) return -2;
++    if (!FL_WRITE_OK(off, 0x1000u) || (off & 0xFFFu))
++        return FL_ERR_RANGE;
++    if (!FL_RAM_OK(took_us, sizeof *took_us)) return FL_ERR_BUFFER;
++    { int rc = fl_enter(&s); if (rc) return rc; }
+     fl_wren();
+     if (!(fl_rdsr(0x05) & 2u)) rc = -3;           /* WEL did not set */
+     else {
++        uint32_t issued = T4_CNT;
+         fl_cs(0); fl_tx(0x20); fl_addr(off); fl_cs(1);
+         fl_inval(off, 4096u);
+-        rc = fl_wait_ready(500000u, took_us);     /* generic NOR max 400 ms */
++        rc = fl_wait_issued(issued, 500000u, 2000000u, took_us);   /* generic NOR max 400 ms */
+     }
+     fl_exit(&s);
+     return rc;
+@@ -213,17 +229,19 @@ static RAMFN int fl_erase4k_ram(uint32_t off, uint32_t *took_us)
+ static RAMFN int fl_prog_ram(uint32_t off, const uint8_t *src, uint32_t n, uint32_t *took_us)
+ {
+     fl_saved_t s; int rc; uint32_t i;
+-    if (!FL_RANGE_OK(off, n) ||
+-        n == 0 || n > 256u || ((off & 0xFFu) + n) > 256u) return -1;    /* one page, no wrap */
+-    if (fl_enter(&s)) return -2;
++    if (!FL_WRITE_OK(off, n) ||
++        n == 0 || n > 256u || ((off & 0xFFu) + n) > 256u) return FL_ERR_RANGE;    /* one page, no wrap */
++    if (!FL_RAM_OK(src, n) || !FL_RAM_OK(took_us, sizeof *took_us)) return FL_ERR_BUFFER;
++    { int rc = fl_enter(&s); if (rc) return rc; }
+     fl_wren();
+     if (!(fl_rdsr(0x05) & 2u)) rc = -3;
+     else {
++        uint32_t issued = T4_CNT;
+         fl_cs(0); fl_tx(0x02); fl_addr(off);
+         for (i = 0; i < n; i++) fl_tx(src[i]);
+         fl_cs(1);
+         fl_inval(off, n);
+-        rc = fl_wait_ready(10000u, took_us);      /* generic NOR max 3 ms */
++        rc = fl_wait_issued(issued, 10000u, 50000u, took_us);      /* generic NOR max 3 ms */
+     }
+     fl_exit(&s);
+     return rc;
+@@ -232,7 +250,9 @@ static RAMFN int fl_prog_ram(uint32_t off, const uint8_t *src, uint32_t n, uint3
+ static RAMFN int fl_read_ram(uint32_t off, uint8_t *dst, uint32_t n)   /* 0x0B fast read */
+ {
+     fl_saved_t s; uint32_t i;
+-    if (fl_enter(&s)) return -2;
++    if (!FL_READ_OK(off, n)) return FL_ERR_RANGE;
++    if (!FL_RAM_OK(dst, n)) return FL_ERR_BUFFER;
++    { int rc = fl_enter(&s); if (rc) return rc; }
+     fl_cs(0); fl_tx(0x0B); fl_addr(off); fl_tx(0xFF);
+     for (i = 0; i < n; i++) dst[i] = fl_rx();
+     fl_cs(1);
+@@ -244,50 +264,19 @@ static RAMFN int fl_read_ram(uint32_t off, uint8_t *dst, uint32_t n)   /* 0x0B f
+ 
+ /* Once at boot, before any XIP read of the data region: map the data area
+  * as an unencrypted XIP window (as the SDK's IOCTL_SET_VM_INFO does). */
+-static void fl_plain_window_init(void)
++static int fl_plain_window_init(void)
+ {
++    uint32_t f = irq_save();
++    if (!fm1_flash_access_ok()) { irq_restore(f); return FL_ERR_BUSY; }
+     SFCENC_CON &= (uint8_t)~2u;
+-    SFCENC_UNENC_L = FL_XIP(0x93000u);            /* 0x0208F000 */
+-    SFCENC_UNENC_H = 0x07FFFFFFu;
++    SFCENC_UNENC_L = FL_XIP(FM1_FLASH_PLAIN_LO);
++    /* Preserve the established full-window setup for the default layout. */
++    SFCENC_UNENC_H = FM1_FLASH_PLAIN_HI == FM1_FLASH_XIP_SIZE ?
++        0x07FFFFFFu : FL_XIP(FM1_FLASH_PLAIN_HI) - 1u;
+     SFCENC_CON |= 2u;
+-    __asm__ volatile("cli" ::: "memory");
+-    fl_inval(0x93000u, 0x100000u - 0x93000u);     /* drop any decrypted lines */
+-    __asm__ volatile("csync\n\tsti" ::: "memory");
+-}
+-
+-static inline uint32_t irq_save(void) { __asm__ volatile("cli" ::: "memory"); return 0; }
+-static inline void irq_restore(uint32_t f) { (void)f; __asm__ volatile("csync\n\tsti" ::: "memory"); }
+-
+-static int fl_erase4k(uint32_t off, uint32_t *took_us)
+-{
+-    uint32_t f = irq_save();
+-    int rc = FL_FAR(fl_erase4k_ram)(off, took_us);
++    fl_inval(FM1_FLASH_PLAIN_LO, FM1_FLASH_PLAIN_HI - FM1_FLASH_PLAIN_LO);
+     irq_restore(f);
+-    return rc;
+-}
+-
+-static int fl_write(uint32_t off, const uint8_t *src_ram, uint32_t n)
+-{
+-    uint32_t took;
+-    while (n) {
+-        uint32_t chunk = 256u - (off & 0xFFu);
+-        int rc;
+-        uint32_t f;
+-        if (chunk > n) chunk = n;
+-        f = irq_save();
+-        rc = FL_FAR(fl_prog_ram)(off, src_ram, chunk, &took);
+-        irq_restore(f);
+-        if (rc) return rc;
+-        off += chunk; src_ram += chunk; n -= chunk;
+-    }
+     return 0;
+ }
+ 
+-/* Read back through XIP (needs fl_plain_window_init) and compare. */
+-static int fl_verify_xip(uint32_t off, const uint8_t *ref, uint32_t n)
+-{
+-    const volatile uint8_t *p = (const volatile uint8_t *)FL_XIP(off);
+-    uint32_t i;
+-    for (i = 0; i < n; i++) if (p[i] != ref[i]) return -(int)(i + 1);
+-    return 0;
+-}
++#include "fm1_flash_api.h"
+diff --git a/chip/fm1_flash_access.h b/chip/fm1_flash_access.h
+new file mode 100644
+index 0000000..4fd110f
+--- /dev/null
++++ b/chip/fm1_flash_access.h
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio) */
++/* Shared by the RAM flash driver and the CPU1 worker. Include in the same
++ * compilation unit as both: like the rest of this BSP, the state is static.
++ * Only CPU0 may enter a flash transaction, with its interrupts masked.
++ * In a build with the second core (FM1_CPU1), a running CPU1 must have acknowledged
++ * that it is in its RAM-only idle loop. Unknown workers are refused; they are never
++ * forcibly stopped mid-job. */
++#pragma once
++#include <stdint.h>
++#include "fm1_cc.h"
++
++/* These primitives may be supplied by a host harness before inclusion. */
++#ifndef FM1_FLASH_ICFG_READ
++FM1_INLINE uint32_t fm1_flash_icfg_read(void)
++{
++    uint32_t v;
++    __asm__ volatile("%0 = icfg" : "=r"(v) :: "memory");
++    return v;
++}
++#define FM1_FLASH_ICFG_READ() fm1_flash_icfg_read()
++#endif
++#ifndef FM1_FLASH_ICFG_WRITE
++FM1_INLINE void fm1_flash_icfg_write(uint32_t v)
++{
++    __asm__ volatile("icfg = %0" :: "r"(v) : "memory");
++}
++#define FM1_FLASH_ICFG_WRITE(v) fm1_flash_icfg_write(v)
++#endif
++#ifndef FM1_FLASH_SYNC
++#define FM1_FLASH_SYNC() __asm__ volatile("csync" ::: "memory")
++#endif
++#ifndef FM1_FLASH_CORE
++FM1_INLINE uint32_t fm1_flash_core(void)
++{
++    uint32_t v;
++    __asm__ volatile("%0 = cnum" : "=r"(v));
++    return v;
++}
++#define FM1_FLASH_CORE() fm1_flash_core()
++#endif
++#ifndef FM1_FLASH_C1_CON
++#define FM1_FLASH_C1_CON (*(volatile uint32_t *)0x1EEE004u)
++#endif
++
++static volatile uint32_t fm1_flash_cpu1_idle;
++#if FM1_CPU1                                    /* what the gate below was built with (fm1_cpu1.h checks it) */
++#define FM1_FLASH_GATE_CPU1 1
++#else
++#define FM1_FLASH_GATE_CPU1 0
++#endif
++
++FM1_INLINE uint32_t irq_save(void)
++{
++    uint32_t f = FM1_FLASH_ICFG_READ();
++    /* ICFG bit 8 is the global IRQ enable the AC79 SDK's local_irq_save clears; it leaves priority-7 sources
++     * running (fm1_irq_attach takes 0..7; fm1-base gives a vendor library's interrupts up to 7), and their
++     * handlers may run from XIP, which the flash driver switches off. Bit 9 is the one cli clears (what this
++     * irq_save ran before): clear both, so everything is held off as before, and give the caller's ICFG back on
++     * restore (it nests). Preserve all other bits, including the current interrupt context. */
++    FM1_FLASH_ICFG_WRITE(f & ~0x300u);
++    FM1_FLASH_SYNC();
++    return f;
++}
++
++FM1_INLINE void irq_restore(uint32_t f)
++{
++    FM1_FLASH_SYNC();
++    FM1_FLASH_ICFG_WRITE(f);
++}
++
++/* CPU0, with its interrupts off: ICFG bit 8 (irq_save, the SDK's local_irq_save) or bit 9 (cli) clear, as the SDK's
++ * cpu_irq_disabled counts them ((icfg & 0x300) != 0x300). The second core is checked only in a build that has it
++ * (FM1_CPU1, defined before the first BSP header): one without it never starts CPU1, so it neither holds CPU1 at its
++ * start nor depends on that; a CPU1 running there is not this build's (as before this gate). */
++FM1_INLINE int fm1_flash_access_ok(void)
++{
++    if (FM1_FLASH_CORE() != 0 || (FM1_FLASH_ICFG_READ() & 0x300u) == 0x300u)
++        return 0;
++#if FM1_FLASH_GATE_CPU1
++    {
++        uint32_t c;
++        FM1_FLASH_SYNC();
++        c = FM1_FLASH_C1_CON;
++        return !(c & 8u) || (c & 2u) || fm1_flash_cpu1_idle == 1u;
++    }
++#else
++    return 1;
++#endif
++}
+diff --git a/chip/fm1_flash_api.h b/chip/fm1_flash_api.h
+new file mode 100644
+index 0000000..99f74b6
+--- /dev/null
++++ b/chip/fm1_flash_api.h
+@@ -0,0 +1,92 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio) */
++/* XIP-side wrappers. Included by fm1_flash.h after the RAM entry points;
++ * kept separate so host tests exercise the same paging/locking code. */
++#pragma once
++
++static uint32_t fl_jedec(void)
++{
++    uint32_t f = irq_save(), id = FL_FAR(fl_jedec_ram)();
++    irq_restore(f);
++    return id;
++}
++
++static uint32_t fl_status(void)
++{
++    uint32_t f = irq_save(), v = FL_FAR(fl_status_ram)();
++    irq_restore(f);
++    return v;
++}
++
++#ifdef FL_UID
++static int fl_uid(uint8_t *dst)
++{
++    uint32_t f = irq_save();
++    int rc = FL_FAR(fl_uid_ram)(dst);
++    irq_restore(f);
++    return rc;
++}
++#endif
++
++static int fl_erase4k(uint32_t off, uint32_t *took_us)
++{
++    uint32_t f = irq_save();
++    int rc = FL_FAR(fl_erase4k_ram)(off, took_us);
++    irq_restore(f);
++    return rc;
++}
++
++static int fl_write(uint32_t off, const uint8_t *src_ram, uint32_t n)
++{
++    uint32_t took, o, left;
++    if (!n) return 0;                           /* nothing to write: 0, whatever off and src_ram are */
++    /* Validate the WHOLE request before the first page can change: inside the part, without wrapping, and every
++     * page inside a write region, as fl_prog_ram checks it. A write may run across regions that touch (the
++     * defaults' AUTO and XDATA1 at 0xE7000), as it could when each page was checked only as it was written. */
++    if (!FL_READ_OK(off, n)) return FL_ERR_RANGE;
++    for (o = off, left = n; left; ) {
++        uint32_t chunk = 256u - (o & 0xFFu);
++        if (chunk > left) chunk = left;
++        if (!FL_WRITE_OK(o, chunk)) return FL_ERR_RANGE;
++        o += chunk; left -= chunk;
++    }
++    if (!FL_RAM_OK(src_ram, n)) return FL_ERR_BUFFER;
++    while (n) {
++        uint32_t chunk = 256u - (off & 0xFFu), f;
++        int rc;
++        if (chunk > n) chunk = n;
++        f = irq_save();
++        rc = FL_FAR(fl_prog_ram)(off, src_ram, chunk, &took);
++        irq_restore(f);
++        if (rc) return rc;
++        off += chunk; src_ram += chunk; n -= chunk;
++    }
++    return 0;
++}
++
++static int fl_read(uint32_t off, uint8_t *dst_ram, uint32_t n)
++{
++    if (!n) return 0;                           /* as fl_write */
++    if (!FL_READ_OK(off, n)) return FL_ERR_RANGE;
++    if (!FL_RAM_OK(dst_ram, n)) return FL_ERR_BUFFER;
++    while (n) {
++        uint32_t chunk = n > 256u ? 256u : n, f = irq_save();
++        int rc = FL_FAR(fl_read_ram)(off, dst_ram, chunk);
++        irq_restore(f);
++        if (rc) return rc;
++        off += chunk; dst_ram += chunk; n -= chunk;
++    }
++    return 0;
++}
++
++/* Plain-window XIP reads are only valid within the explicitly mapped area. */
++static int fl_verify_xip(uint32_t off, const uint8_t *ref, uint32_t n)
++{
++    const volatile uint8_t *p;
++    uint32_t i;
++    if (!FL_PLAIN_OK(off, n)) return FL_ERR_RANGE;
++    if (!FL_RAM_OK(ref, n)) return FL_ERR_BUFFER;
++    p = (const volatile uint8_t *)(uintptr_t)FL_XIP(off);
++    for (i = 0; i < n; i++) if (p[i] != ref[i]) return -(int)(i + 1);
++    return 0;
++}
+diff --git a/chip/fm1_flash_ext.h b/chip/fm1_flash_ext.h
+index 7dc4b38..adbb3ad 100644
+--- a/chip/fm1_flash_ext.h
++++ b/chip/fm1_flash_ext.h
+@@ -2,7 +2,8 @@
+  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
+ /* Expanded flash, EXPERIMENTAL: what to do when the FM-1's SOIC-8 flash (stock: a 1 MiB part, JEDEC 85 60 14) is
+  * replaced by a larger one. Pure logic, no registers: it decides the size and where the extra room is. The
+- * read/erase/program entry points stay those of fm1_flash.h; they only need the limit passed in.
++ * read/erase/program entry points stay those of fm1_flash.h: set FM1_FLASH_SIZE and
++ * FM1_FLASH_WRITE_REGIONS before inclusion, then check the detected size before allowing writes.
+  *
+  * Standard SPI NOR (Winbond, GigaDevice, Puya, Macronix, ...) puts the capacity in the last JEDEC byte as
+  * log2(bytes): 0x14 = 1 MiB, 0x15 = 2, 0x16 = 4, 0x17 = 8, 0x18 = 16 MiB, 0x19 = 32 MiB.
+diff --git a/chip/fm1_flash_policy.h b/chip/fm1_flash_policy.h
+new file mode 100644
+index 0000000..a7f311a
+--- /dev/null
++++ b/chip/fm1_flash_policy.h
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio) */
++/* Flash capacity and application-owned write regions. No register accesses.
++ * Define FM1_FLASH_WRITE_REGIONS(X) before inclusion, for example:
++ *   #define FM1_FLASH_WRITE_REGIONS(X) X(0x97000u, 0xA0000u)
++ * Each X(lo, hi) is a half-open region. A request must fit wholly in one.
++ * Bounds must be constants: the RAM driver must not fetch a table from XIP.
++ * FL_RANGE_OK remains an override for existing firmware and the loader.
++ * The legacy Felucca layout below is only the compatibility default. */
++#pragma once
++#include <stdint.h>
++
++#ifndef FM1_FLASH_SIZE
++#define FM1_FLASH_SIZE 0x100000u
++#endif
++#if FM1_FLASH_SIZE < 0x100000u || FM1_FLASH_SIZE > 0x1000000u
++#error "FM1_FLASH_SIZE must be 1..16 MiB (3-byte addressing only)"
++#endif
++/* Physical capacity does not establish how much the SFC can map. */
++#ifndef FM1_FLASH_XIP_SIZE
++#define FM1_FLASH_XIP_SIZE 0x100000u
++#endif
++#ifndef FM1_FLASH_PLAIN_LO
++#define FM1_FLASH_PLAIN_LO 0x93000u
++#endif
++#ifndef FM1_FLASH_PLAIN_HI
++#define FM1_FLASH_PLAIN_HI FM1_FLASH_XIP_SIZE
++#endif
++#if FM1_FLASH_XIP_SIZE > FM1_FLASH_SIZE || FM1_FLASH_PLAIN_LO < 0x4000u || \
++    FM1_FLASH_PLAIN_LO >= FM1_FLASH_PLAIN_HI || FM1_FLASH_PLAIN_HI > FM1_FLASH_XIP_SIZE
++#error "Invalid flash XIP/plain window"
++#endif
++
++#define FL_IN(off, n, lo, hi) ((uint32_t)(hi) >= (uint32_t)(lo) && \
++    (uint32_t)(off) >= (uint32_t)(lo) && (uint32_t)(off) <= (uint32_t)(hi) && \
++    (uint32_t)(n) <= (uint32_t)(hi) - (uint32_t)(off))
++
++/* Compatibility names; new applications supply their own regions above. */
++#define FL_DATA_LO 0x00097000u
++#define FL_DATA_HI 0x000E0000u
++#define FL_GLOB_LO 0x000FC000u
++#define FL_GLOB_HI 0x000FF000u
++#define FL_OTA_LO  0x000E0000u
++#define FL_OTA_HI  0x000E5000u
++#define FL_AUTO_LO 0x000E5000u
++#define FL_AUTO_HI 0x000E7000u
++#define FL_XDATA0_LO 0x00093000u
++#define FL_XDATA0_HI 0x00097000u
++#define FL_XDATA1_LO 0x000E7000u
++#define FL_XDATA1_HI 0x000FC000u
++#define FL_STORE_OK(off, n) (FL_IN(off, n, FL_DATA_LO, FL_DATA_HI) || \
++    FL_IN(off, n, FL_GLOB_LO, FL_GLOB_HI) || FL_IN(off, n, FL_AUTO_LO, FL_AUTO_HI))
++#define FL_XDATA_OK(off, n) (FL_IN(off, n, FL_XDATA0_LO, FL_XDATA0_HI) || \
++    FL_IN(off, n, FL_XDATA1_LO, FL_XDATA1_HI))
++#ifndef FL_RANGE_OK
++#ifndef FM1_FLASH_WRITE_REGIONS
++#define FM1_FLASH_WRITE_REGIONS(X) \
++    X(FL_DATA_LO, FL_DATA_HI) X(FL_GLOB_LO, FL_GLOB_HI) \
++    X(FL_AUTO_LO, FL_AUTO_HI) X(FL_XDATA0_LO, FL_XDATA0_HI) \
++    X(FL_XDATA1_LO, FL_XDATA1_HI) X(FL_OTA_LO, FL_OTA_HI)
++#endif
++#define FM1_FLASH_REGION_OK(lo, hi) || FL_IN(off, n, lo, hi)
++static inline __attribute__((always_inline)) int fm1_flash_region_ok(uint32_t off, uint32_t n)
++{
++    (void)off; (void)n;                         /* an empty region list is read-only */
++    return 0 FM1_FLASH_WRITE_REGIONS(FM1_FLASH_REGION_OK);
++}
++#undef FM1_FLASH_REGION_OK
++#define FL_RANGE_OK(off, n) fm1_flash_region_ok(off, n)
++#endif
++
++#define FL_READ_OK(off, n) FL_IN(off, n, 0u, FM1_FLASH_SIZE)
++#define FL_WRITE_OK(off, n) (FL_READ_OK(off, n) && FL_RANGE_OK(off, n))
++#define FL_PLAIN_OK(off, n) FL_IN(off, n, FM1_FLASH_PLAIN_LO, FM1_FLASH_PLAIN_HI)
++#define FL_RAM_OK(p, n) ((uintptr_t)(p) >= 0x01C00000u && \
++    (uintptr_t)(p) <= 0x01C80000u && (uint32_t)(n) <= 0x01C80000u - (uintptr_t)(p))
++
++#define FL_ERR_RANGE   (-1)
++#define FL_ERR_MODE    (-2)
++#define FL_ERR_WEL     (-3)
++#define FL_ERR_TIMEOUT (-4)
++#define FL_ERR_BUSY    (-5)
++#define FL_ERR_BUFFER  (-6)
+diff --git a/chip/fm1_flash_wait.h b/chip/fm1_flash_wait.h
+new file mode 100644
+index 0000000..38a4671
+--- /dev/null
++++ b/chip/fm1_flash_wait.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (c) 2026 Julius Vitkauskas */
++/* Completion of an issued erase / page program, for fm1_flash.h's RAM driver and its host model
++ * (tests/flash_wait_test.c). The includer supplies RAMINL, fl_rdsr(cmd), T4_CNT (24 MHz, free-running) and
++ * fl_reset_busy() (does not return: fm1_flash.h resets the part, then the chip).
++ *
++ * fl_wait_issued(issued, normal, extended, took): issued is T4_CNT read before the command went out, so the time
++ * counts the command's SPI transfer and the cache invalidation too. It returns only once SR1.BUSY reads clear:
++ *   - clear within `normal` us: 0;
++ *   - clear later (but before `extended`): FL_ERR_LATE_READY (-4): the code a part
++ *     still busy at the normal bound got from fl_wait_ready, so callers see the same codes for the same
++ *     cases;
++ *   - still busy at `extended` us: fl_reset_busy().
++ * *took gets the microseconds to the status read that saw BUSY clear.
++ * Before, a part busy at the normal bound made fl_wait_ready return -4 and the driver switched XIP back on while the
++ * part was still erasing or programming. A NOR part does not answer reads while it erases or programs (no
++ * read-while-write), so the next code or data fetched through XIP was whatever the bus returned. A slow part now
++ * finishes first; a stuck one ends in a reset, never in a fetch from it.
++ * fm1_flash.h's bounds are generic SPI NOR figures, not measurements of the FM-1's part: normal = the bounds
++ * fl_wait_ready had (sector erase 500 ms, page program 10 ms, above the generic NOR maxima of 400 ms and 3 ms),
++ * extended = 2 s and 50 ms. What the chip's boot does with a part that stays busy after the reset is not known.
++ * The unsigned difference survives one TIMER4 wrap (178.9 s), far beyond either bound. */
++#pragma once
++#define FL_ERR_LATE_READY (-4)
++RAMINL int fl_wait_issued(uint32_t issued, uint32_t normal, uint32_t extended, uint32_t *took_us)
++{
++    for (;;) {
++        uint32_t status = fl_rdsr(0x05), dt = (T4_CNT - issued) / 24u;
++        if (!(status & 1u)) { *took_us = dt; return dt <= normal ? 0 : FL_ERR_LATE_READY; }
++        if (dt >= extended) fl_reset_busy();
++    }
++}
+diff --git a/chip/fm1_guard.h b/chip/fm1_guard.h
+index 0ae6a37..aaf5e7c 100644
+--- a/chip/fm1_guard.h
++++ b/chip/fm1_guard.h
+@@ -17,8 +17,10 @@
+  *                     attached; fm1_guard_unlock_top() reopens it.
+  *   bus-invalid       fetch/read/write of unmapped space (NULL page, XIP
+  *                     writes) -> DBG_MSG bits 4, 5, 16..21.
+- *   PC limit          instruction fetch outside [0x02000120, _etext]
+- *                     -> DBG_MSG bit 12.
++ *   PC limit          instruction fetch outside [0x02000120, _etext] and the
++ *                     RAM code [_rt_start, _rt_end) (or up to the app's
++ *                     _rt_pc_end, when it gives one past _rt_end)
++ *                     -> DBG_MSG bit 12 (CPU0), bit 10 (CPU1).
+  */
+ #pragma once
+ #include <stdint.h>
+@@ -40,6 +42,9 @@
+ 
+ extern char _guard0[], _ustack_lo[], _guard1[], _sstack_lo[], _sstack_top[], _etext[];
+ extern uint32_t _rt_start[], _rt_end[];
++extern uint32_t _rt_pc_end[] __attribute__((weak));   /* (optional, an app's linker script) the end of the RAM that may
++                                                       * run code when it lies past _rt_end: code an app copies into
++                                                       * RAM at run time (a NOLOAD slot after .ram_text). Absent: 0 */
+ 
+ enum { FM1_GUARD_STACK = 1, FM1_GUARD_WRITE = 2, FM1_GUARD_BUS = 4, FM1_GUARD_PC = 8 };
+ 
+@@ -79,8 +84,13 @@ static void fm1_guard_enable(uint32_t which)
+     if (which & FM1_GUARD_PC) {
+         FM1_PC_LIMIT0_L = 0x02000120u;
+         FM1_PC_LIMIT0_H = (uint32_t)(uintptr_t)_etext;
+-        {   /* RAM code (.ram_text); with none, repeat the XIP window */
++        {   /* RAM code (.ram_text, and up to _rt_pc_end if an app gives one); with none, repeat the XIP window.
++             * A fetch past this window faults (either core): code copied into RAM after .ram_text must lie below
++             * _rt_pc_end */
+             volatile uint32_t rs = (uint32_t)(uintptr_t)_rt_start, re = (uint32_t)(uintptr_t)_rt_end;
++            volatile uint32_t rx = (uint32_t)(uintptr_t)_rt_pc_end;
++            if (re > rs && rx > re)
++                re = rx;
+             FM1_PC_LIMIT1_L = re > rs ? rs : 0x02000120u;
+             FM1_PC_LIMIT1_H = re > rs ? re - 1u : (uint32_t)(uintptr_t)_etext;
+         }
+diff --git a/chip/fm1_irq.h b/chip/fm1_irq.h
+index df13e91..be2ac6b 100644
+--- a/chip/fm1_irq.h
++++ b/chip/fm1_irq.h
+@@ -96,6 +96,10 @@ static void fm1_irq_attach(uint32_t n, void (*h)(void), uint32_t prio)   /* IRQs
+     FM1_VEC[n] = (uint32_t)(uintptr_t)h;
+     FM1_ICFG(n) = (FM1_ICFG(n) & ~(0xFu << sh)) | ((((prio & 7u) << 1) | 1u) << sh);
+ }
++/* the software interrupts SOFT0..7 (IRQ FM1_IRQ_SOFT0 + n): raised by setting their latch (taken once nothing of their
++ * priority or above runs), cleared by their handler */
++static inline void fm1_soft_irq_raise(uint32_t n) { FM1_ILAT_SET = 1u << (n & 7u); }
++static inline void fm1_soft_irq_clear(uint32_t n) { FM1_ILAT_CLR = 1u << (n & 7u); }
+ static void fm1_irq_mask(uint32_t n) { FM1_ICFG(n) &= ~(1u << ((n & 7u) * 4u)); }
+ static void fm1_irq_unmask(uint32_t n) { FM1_ICFG(n) |= 1u << ((n & 7u) * 4u); }
+ static inline uint32_t fm1_uptime_ms(void) { return *(volatile uint32_t *)0x10804u / 24000u; }   /* TIMER4, as fm1_fault_c */
+diff --git a/chip/fm1_isr.S b/chip/fm1_isr.S
+index fc2967d..0f99c11 100644
+--- a/chip/fm1_isr.S
++++ b/chip/fm1_isr.S
+@@ -18,3 +18,7 @@
+ 
+ 	FM1_ISR isr_timer5, fm1_timer5_irq
+ 	FM1_ISR isr_alnk0, fm1_alnk0_irq
++	/* SOFT0 (fm1_soft_irq_raise): an application that attaches it defines fm1_soft0_irq (weak here: one that does not
++	 * links without it, the wrapper unused) */
++	.weak fm1_soft0_irq
++	FM1_ISR isr_soft0, fm1_soft0_irq
+diff --git a/chip/fm1_uart.h b/chip/fm1_uart.h
+index 74dc6b7..600910e 100644
+--- a/chip/fm1_uart.h
++++ b/chip/fm1_uart.h
+@@ -6,8 +6,17 @@
+  *
+  *   fm1_uart1_midi_init(ring, len)   len a power of two, ring aligned 16;
+  *                                    before TIMER5 starts (PORTH RMW)
+- *   fm1_uart1_rx_take()              bytes DMA'd since the last call
+- */
++ *   fm1_uart1_rx_event()             nonzero: a time-out or RX-count event is pending
++ *   fm1_uart1_rx_take()              bytes DMA'd since the last call (latches the count)
++ *
++ * The count: the vendor SDK's own UART driver (AC79 SDK cpu.a spec_uart.c, uartx_isr) latches it (RDC), clears
++ * the pendings and reads HRXCNT only on an RX-count (RPND) or time-out (OTPND) event, never at an arbitrary time.
++ * A latch with no event is undocumented use; the TRS jack's late notes (a note-on heard at the key's release,
++ * 1.19.x) suggest bytes of a message still in flight are not counted then until more bytes come. So the poll
++ * latches on an event (as the SDK) and only now and then without one (a fallback). OTCNT: the SDK's
++ * idle_sys_clk_cnt, the idle time in UART clocks (48 MHz here, ASSUMED as the SDK's clk_src PLL_48M boards):
++ * 16000 = 0.33 ms, about one byte at 31250 baud. RXCNT: the bytes per RPND (the SDK: max_continue_recv_cnt, not
++ * the ring's length), 16: a dense stream with no idle gap is still taken every 5 ms. */
+ #pragma once
+ #include <stdint.h>
+ #include "fm1_cc.h"
+@@ -42,15 +51,20 @@ FM1_INLINE void fm1_uart1_midi_init(volatile uint8_t *ring, uint32_t len)
+     FM1_UM_PH_PU |= 1u << 8;
+     FM1_UT1_RXSADR = (uint32_t)(uintptr_t)ring;
+     FM1_UT1_RXEADR = (uint32_t)(uintptr_t)ring + len;
+-    FM1_UT1_RXCNT = len;
++    FM1_UT1_RXCNT = len < 16u ? len : 16u;             /* RPND every 16 bytes (see above) */
+     FM1_UT1_BAUD = 48000000u / 31250u / 4u - 1u;       /* 383 */
+-    FM1_UT1_OTCNT = 60000u;
++    FM1_UT1_OTCNT = 16000u;                            /* ~0.33 ms of silence (see above) */
+     __asm__ volatile("csync" ::: "memory");
+     FM1_UT1_CON0 = 0x40u | 0x80u | 0x1000u | 0x400u;   /* RXDMA, RDC, clear R/OT; no IEs */
+     __asm__ volatile("csync" ::: "memory");
+     FM1_UT1_CON0 |= 1u;                                /* UTEN last */
+ }
+ 
++FM1_INLINE uint32_t fm1_uart1_rx_event(void)
++{
++    return FM1_UT1_CON0 & 0x4800u;                     /* RPND (14) / OTPND (11) */
++}
++
+ FM1_INLINE uint32_t fm1_uart1_rx_take(void)
+ {
+     FM1_UT1_CON0 |= 0x80u;                             /* RDC: latch the count */
+diff --git a/chip/ota.c b/chip/ota.c
+index 9ac5e6a..ebcc9e3 100644
+--- a/chip/ota.c
++++ b/chip/ota.c
+@@ -138,22 +138,33 @@ static void ota_reply_identity(void)
+     ota_send_msg(0x11, id, sizeof id);
+ }
+ 
++/* a firmware's main loop with SysEx handlers of its own (main_fm1.c) sets ota_defer around its ota_service(): a
++ * pending frame that is not in the update's framing is then released only once the main loop has offered it to its
++ * handlers (ota_seen, set by the main loop when none of them took it). Without it a frame that arrived between the
++ * main loop's look and ota_service() was taken here and dropped, never seen by the app (about 1 % of a host's dumps).
++ * ota_defer 0 (the update's sessions, the loader, the tests): every frame is released as before */
++static uint8_t ota_defer, ota_seen;
++
+ /* decode the pending frame; returns its decoded length (0 = not ours) */
+ static uint32_t ota_take(void)
+ {
+     const uint8_t *p;
+     uint32_t n, d, s = 0, i;
++    int ok;
+     if (!ota_frame_get(&p, &n))
+         return 0;
+     d = ota_unpack7(p, n, ota_dec, sizeof ota_dec);
++    ok = !(d < 7u || d > sizeof ota_dec || ota_dec[0] != 0 || ota_dec[1] != 0x59 || ota_rd24(ota_dec + 3) + 7u != d);
++    if (ok) {
++        for (i = 6; i + 1u < d; i++)
++            s += ota_dec[i];
++        ok = (uint8_t)~s == ota_dec[d - 1u];
++    }
++    if (!ok && ota_defer && !ota_seen)
++        return 0;                                   /* not ours, not yet offered: left for the main loop's handlers */
+     ota_frame_done();
+-    if (d < 7u || d > sizeof ota_dec || ota_dec[0] != 0 || ota_dec[1] != 0x59 || ota_rd24(ota_dec + 3) + 7u != d)
+-        return 0;
+-    for (i = 6; i + 1u < d; i++)
+-        s += ota_dec[i];
+-    if ((uint8_t)~s != ota_dec[d - 1u])
+-        return 0;
+-    return d;
++    ota_seen = 0;
++    return ok ? d : 0;
+ }
+ 
+ /* main loop, outside a session: answer handshakes. Returns the frame's decoded length (0: none), the frame in
+@@ -204,6 +215,15 @@ static int ota_read(uint32_t addr, uint8_t *dst, uint32_t len)
+     return -1;
+ }
+ 
++/* whether a boot area other than M-VAVE's may be written on this FM-1: a firmware defines it before including this
++ * file (1: any). Such a boot area is m-bootloader's: its installer's own (a writer with no flash.bin), or one that
++ * names its board ("AC79BLID") in a flash.bin. m-bootloader 1.1 / 1.2 left one FM-1 with the newer flash part
++ * (UC25HQ80, JEDEC B3 60 14) that did not start (m-bootloader's README): a firmware refuses it on a part it has not
++ * seen one start on. Refused before anything is erased: -5, as a boot area not to write */
++#ifndef OTA_OTHER_BOOT_OK
++#define OTA_OTHER_BOOT_OK() 1
++#endif
++
+ static int ota_memeq(const uint8_t *a, const uint8_t *b, uint32_t n)
+ {
+     while (n--)
+@@ -252,8 +272,8 @@ static int ota_boot_valid(uint32_t fl_off, uint32_t fl_len, uint8_t *b)
+         pcrc = ota_crc16(b + h, n - h, pcrc);
+         fcrc = ota_crc16(b + h, n - h, fcrc);
+         if (!i && ota_memeq(b + 16 + 0x40, (const uint8_t *)"AC79BLID", 8) &&
+-            !ota_memeq(b + 16 + 0x48, (const uint8_t *)"fm1", 4))
+-            return -5;                                      /* another board's */
++            (!ota_memeq(b + 16 + 0x48, (const uint8_t *)"fm1", 4) || !OTA_OTHER_BOOT_OK()))
++            return -5;                                      /* another board's, or not on this FM-1's flash */
+     }
+     return pcrc == pwant && fcrc == dcrc ? 0 : -5;
+ }
+@@ -330,6 +350,8 @@ static int ota_stage(void)                       /* steps 1..6; 0 = host said su
+         own = ota_memeq(b + i, (const uint8_t *)"FELUCCA-LOADER-1", 16) && ota_rd32(b + 0x20 + 4) <= 0x14000u;
+     /* 3. a flash image with it: Felucca's writer never writes its head (the app area only); any other may,
+      *    so its boot area must be a bootable one for the FM-1 (no flash.bin: the writer brings its own) */
++    if (!fl_off && !own && !OTA_OTHER_BOOT_OK())
++        return -5;                                          /* a writer bringing its own boot area (m-bootloader's) */
+     if (fl_off && !own) {
+         ota_show(2, 0);
+         if ((rc = ota_boot_valid(fl_off, fl_len, b)) != 0)
+diff --git a/chip/usb.c b/chip/usb.c
+index a1e03a5..e30eac1 100644
+--- a/chip/usb.c
++++ b/chip/usb.c
+@@ -102,6 +102,9 @@ static struct {
+ #ifndef FELUCCA_UAC_DEEP
+ #define FELUCCA_UAC_DEEP 0
+ #endif
++#ifndef FELUCCA_UAC_PAT
++#define FELUCCA_UAC_PAT 0        /* 1: 44.1 kHz packets of 44 or 45 frames only (uac_packet) */
++#endif
+ #ifndef FELUCCA_UAC_RING_ATTR
+ #define FELUCCA_UAC_RING_ATTR
+ #endif
+@@ -136,6 +139,28 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
+ #endif
+ #define UAC_MAXP (UA_MAXF * 4u)
+ _Static_assert(UA_HI + HALF_FRAMES + UA_MAXF < UA_N, "the ring holds the band, a render and a packet");
++/* Above the band. The 44 / 45 frames of FELUCCA_UAC_PAT take at most 0.88 frames a ms more than the I2S gives (in
++ * the band one frame more or less per fill sample, so the host sees single 45s, not runs of them; every 44 a 45
++ * above UA_HI + UA_FAST): what a host's stall left in the ring (44 frames a ms of it) took ~50 times the stall to
++ * send, a second stall meanwhile found less room, and a full ring dropped a whole block, a hard click. So:
++ *   a fill sample above UA_SKIP skips the excess: the reader jumps to UA_SKIP_TO frames before the writer (the band's
++ *     middle at the next sample, a render being one half), crossfading over UA_XF frames inside the one packet;
++ *   a block that finds the ring full is a gap: the frames before it fade out (the reader is far behind them), the
++ *     ones after it fade in, each over UA_XF frames; one gap for as long as the ring stays full (counted once);
++ *   so is the ring's (re)start: the priming's silence, then the first block faded in.
++ * A host that stops taking packets keeps the ring fed (full, a gap); when it takes them again, the old frames go on
++ * from where it stopped and the skip brings the latency back at once: no silence, no hard step. */
++#define UA_XF 32u                /* frames of a crossfade or fade; a power of two */
++#define UA_FAST (HALF_FRAMES / 4u)
++#define UA_SKIP_TO (UA_PRIME + HALF_FRAMES)
++#define UA_SKIP ((UA_HI + UA_N - HALF_FRAMES) / 2u)
++_Static_assert((UA_XF & (UA_XF - 1u)) == 0 && UA_XF <= 44u, "a crossfade inside one packet");
++_Static_assert(UA_SKIP > UA_HI + UA_FAST && UA_SKIP_TO + UA_XF + UA_MAXF < UA_N, "the skip's levels");
++#if FELUCCA_UAC_48K
++#define UA_SKIP_TO48 (UA_PRIME48 + UA_REND48)
++#define UA_SKIP48 ((UA_HI48 + UA_N - UA_REND48) / 2u)
++_Static_assert(UA_SKIP48 > UA_HI48 + UA_FAST && UA_SKIP_TO48 + UA_XF + UA_MAXF < UA_N, "the skip's levels (48 kHz)");
++#endif
+ static uint32_t ua_ring[UA_N] FELUCCA_UAC_RING_ATTR;
+ static volatile uint32_t ua_w, ua_r;
+ static uint32_t ep4tx[UA_MAXF] __attribute__((aligned(4)));
+@@ -149,13 +174,21 @@ static struct {
+     uint8_t feed;                /* this render feeds the ring (sampled when it starts) */
+     uint8_t wait;                /* polls the queued packet has waited */
+     uint8_t e0_rx;               /* SET_CUR sampling frequency: data stage pending */
++    uint8_t gap;                 /* the next block fades in (after the priming, or a block the full ring dropped) */
++    uint8_t adj_ok;              /* a fill sample not yet acted on: one frame more or less may go */
++    uint8_t wait_max;            /* the longest wait of a packet for its IN token since the stream started, polls */
+     volatile uint32_t fill_min;  /* ring fill when the last render started */
+     uint32_t acc;                /* 44.1 frames per ms: 0.1 frame steps */
+     uint32_t last;               /* the last frame sent, repeated on an underrun */
+     uint32_t starts, pkts, frames;               /* frames in packets sent from the ring */
+-    uint32_t underruns, overruns, missed;        /* glitches: ring empty (repeat), ring full (drop), no packet ready */
++    uint32_t underruns, overruns, missed;        /* glitches: ring empty (repeat), ring full (a gap, faded), no packet
++                                                  * ready */
+     uint32_t stalls;                             /* the host stopped reading for > 20 ms (alt still 1) */
++    uint32_t ov_read;                            /* overruns while the host was taking packets (not a stall) */
++    uint32_t skips;                              /* the excess after a stall skipped (crossfaded) */
++    uint32_t late;                               /* packets that waited >= 2.5 ms for their IN token (host gaps) */
+     uint32_t adj_up, adj_down;                   /* packets one frame longer / shorter than the pattern */
++    uint32_t odd;                                /* 44.1 kHz packets of other than 44 or 45 frames */
+     uint32_t fill_lo, fill_hi;                   /* range of fill_min since the stream started */
+     uint32_t rate_sets;                          /* SET_CUR sampling frequency requests */
+ } uac;
+@@ -586,6 +619,7 @@ static void uac_stream(uint32_t alt)                    /* SET_INTERFACE, config
+         uac.starts++;
+         uac.fill_lo = 0xFFFFFFFFu;
+         uac.fill_hi = 0;
++        uac.wait_max = 0;
+     }
+ }
+ 
+@@ -1243,12 +1277,14 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
+         RING_PUBLISH();
+         ua_w = r + prime;
+         uac.fill_min = prime;
++        uac.gap = 1;                                    /* (the first block fades in) */
+         RING_PUBLISH();
+         uac.go = 1;
+         return;
+     }
+     fill = ua_w - ua_r;
+     uac.fill_min = fill;
++    uac.adj_ok = 1;
+     if (fill < uac.fill_lo)
+         uac.fill_lo = fill;
+     if (fill > uac.fill_hi)
+@@ -1262,6 +1298,52 @@ static inline int32_t uac_s16(int32_t v)
+ /* a sample as the I2S takes it (24-bit, fm1_audio.h) to 16 bits, rounded */
+ static inline int32_t uac_in16(int32_t v) { return uac_s16((v + 128) >> 8); }
+ 
++/* a frame (16-bit L | R << 16) x g / UA_XF */
++static inline uint32_t uac_scale(uint32_t f, uint32_t g)
++{
++    int32_t l = (int16_t)(f & 0xFFFFu) * (int32_t)g / (int32_t)UA_XF;
++    int32_t r = (int16_t)(f >> 16) * (int32_t)g / (int32_t)UA_XF;
++    return (uint32_t)(uint16_t)l | (uint32_t)(uint16_t)r << 16;
++}
++/* old's frame into nu's: k of UA_XF */
++static inline uint32_t uac_mix(uint32_t old, uint32_t nu, uint32_t k)
++{
++    int32_t l = (int16_t)(old & 0xFFFFu) * (int32_t)(UA_XF - k) + (int16_t)(nu & 0xFFFFu) * (int32_t)k;
++    int32_t r = (int16_t)(old >> 16) * (int32_t)(UA_XF - k) + (int16_t)(nu >> 16) * (int32_t)k;
++    return (uint32_t)(uint16_t)(l / (int32_t)UA_XF) | (uint32_t)(uint16_t)(r / (int32_t)UA_XF) << 16;
++}
++/* the audio ISR: a block found the ring full. Once a gap: the frames before it (written, not read: the ring holds
++ * ~UA_N, the reader is far from them) fade out; the next block written fades in (uac_fade_in). Counted once a gap,
++ * and apart while the host was taking packets (not a stall: a producer ahead of the host's reading) */
++static void uac_ring_full(uint32_t w)
++{
++    uint32_t i;
++    if (uac.gap)
++        return;
++    uac.gap = 1;
++    uac.overruns++;
++    if (uac.wait < 5u)
++        uac.ov_read++;
++    if (w - ua_r < UA_XF + 2u * UA_MAXF)
++        return;                                         /* (not with a full ring) */
++    for (i = 0; i < UA_XF; i++) {
++        uint32_t *f = &ua_ring[(w - UA_XF + i) & (UA_N - 1u)];
++        *f = uac_scale(*f, UA_XF - 1u - i);
++    }
++}
++/* the audio ISR: a block went into the ring at w (n frames, not yet published); after a gap its first ones fade in */
++static void uac_fade_in(uint32_t w, uint32_t n)
++{
++    uint32_t i;
++    if (!uac.gap)
++        return;
++    uac.gap = 0;
++    for (i = 0; i < UA_XF && i < n; i++) {
++        uint32_t *f = &ua_ring[(w + i) & (UA_N - 1u)];
++        *f = uac_scale(*f, i);
++    }
++}
++
+ #if FELUCCA_UAC_48K
+ /* 44.1 -> 48 kHz (x 160 / 147), one block: each input frame enters the history, then the 1 or 2 output
+  * frames whose newest input it is: phase ph, the window of UAC_FIR_N frames ending at it, the taps of
+@@ -1269,8 +1351,8 @@ static inline int32_t uac_in16(int32_t v) { return uac_s16((v + 128) >> 8); }
+ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
+ {
+     uint32_t w = ua_w, i, j, k = 0, h = rs.w, ph = rs.ph;
+-    if (UA_N - (w - ua_r) < n + n / 8u + 2u) {         /* nobody reads: drop the block (<= n * 160 / 147 + 1) */
+-        uac.overruns++;
++    if (UA_N - (w - ua_r) < n + n / 8u + 2u) {         /* full: drop the block (<= n * 160 / 147 + 1), a gap */
++        uac_ring_full(w);
+         return;
+     }
+     for (i = 0; i < n; i++) {
+@@ -1316,6 +1398,7 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
+     }
+     rs.w = h;
+     rs.ph = ph;
++    uac_fade_in(w, k);
+     RING_PUBLISH();
+     ua_w = w + k;
+ }
+@@ -1332,8 +1415,8 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)
+         return;
+     }
+ #endif
+-    if (UA_N - (w - ua_r) < n) {                        /* nobody reads: drop the block */
+-        uac.overruns++;
++    if (UA_N - (w - ua_r) < n) {                        /* full: drop the block, a gap */
++        uac_ring_full(w);
+         return;
+     }
+ #if FELUCCA_UAC_TONE
+@@ -1352,6 +1435,7 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)
+         ua_ring[(w + i) & (UA_N - 1u)] = (uint32_t)(uint16_t)uac_in16(out[2u * i]) |
+                                          (uint32_t)(uint16_t)uac_in16(out[2u * i + 1u]) << 16;
+ #endif
++    uac_fade_in(w, n);
+     RING_PUBLISH();
+     ua_w = w + n;
+ }
+@@ -1360,12 +1444,14 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)
+  * primed, silence. An empty ring repeats the last frame. Returns the frame count. */
+ static uint32_t uac_packet(uint32_t *d)
+ {
+-    uint32_t n = 44u, r, fill, k, i, lo = UA_LO, hi = UA_HI;
++    uint32_t n = 44u, r, fill, k, i, lo = UA_LO, hi = UA_HI, skip = UA_SKIP, skip_to = UA_SKIP_TO;
+ #if FELUCCA_UAC_48K
+     if (uac.r48) {                                      /* 48 frames a ms, no pattern */
+         n = 48u;
+         lo = UA_LO48;
+         hi = UA_HI48;
++        skip = UA_SKIP48;
++        skip_to = UA_SKIP_TO48;
+     } else
+ #endif
+     {
+@@ -1380,16 +1466,43 @@ static uint32_t uac_packet(uint32_t *d)
+             d[i] = 0;
+         return n;
+     }
++    /* FELUCCA_UAC_PAT: at 44.1 kHz only a 44 becomes a 45 and a 45 a 44, so every packet is 44 or 45 frames, the
++     * sizes a ~44.1 kHz clock gives (44,117.6 Hz: 44.12 a ms); without it a 45 + 1 (46) or a 44 - 1 (43) goes out
++     * whenever the fill's sample (once a half, beating with the 1 ms packets) leaves the band: a few to ~100 a
++     * second, lossless for a host that takes the count (Linux), a step in the rate for one that measures it */
+     if (uac.fill_min > hi) {
+-        n++;
+-        uac.adj_up++;
++        if ((!FELUCCA_UAC_PAT || uac.r48 || n == 44u) && (uac.adj_ok || uac.fill_min > hi + UA_FAST)) {
++            n++;
++            uac.adj_up++;
++            uac.adj_ok = 0;
++        }
+     } else if (uac.fill_min < lo) {
+-        n--;
+-        uac.adj_down++;
++        if ((!FELUCCA_UAC_PAT || uac.r48 || n == 45u) && (uac.adj_ok || uac.fill_min + UA_FAST < lo)) {
++            n--;
++            uac.adj_down++;
++            uac.adj_ok = 0;
++        }
+     }
++    if (!uac.r48 && (n < 44u || n > 45u))
++        uac.odd++;
+     r = ua_r;
+     fill = ua_w - r;
+     RING_PUBLISH();                                     /* the slots after the index */
++    if (uac.fill_min > skip && fill > skip_to + UA_XF + n) {   /* far above the band: skip the excess (judged on the
++                                                         * fill now too, so one sample is not skipped twice) */
++        const uint32_t j = fill - skip_to;              /* the reader's jump: skip_to - n left after this packet */
++        for (i = 0; i < n; i++) {
++            const uint32_t nu = ua_ring[(r + j + i) & (UA_N - 1u)];
++            d[i] = i < UA_XF ? uac_mix(ua_ring[(r + i) & (UA_N - 1u)], nu, i) : nu;
++        }
++        uac.skips++;
++        uac.last = d[n - 1u];
++        RING_PUBLISH();
++        ua_r = r + j + n;
++        uac.pkts++;
++        uac.frames += n;
++        return n;
++    }
+     k = fill < n ? fill : n;
+     for (i = 0; i < k; i++)
+         d[i] = ua_ring[(r + i) & (UA_N - 1u)];
+@@ -1409,8 +1522,10 @@ static uint32_t uac_packet(uint32_t *d)
+ 
+ /* TIMER5, 2 kHz, also nested in the render: the host takes one packet per 1 ms frame; queue the
+  * next one as soon as the last has gone (TxPktRdy clear). Not paced on SOF-pending (see usb_poll).
+- * The ring is fed only while the host reads: it often selects alt 1 long before its first IN token,
+- * and a recorder may stop reading without going back to alt 0 (a packet waiting > 20 ms). */
++ * The ring is fed once the host has taken a packet: it often selects alt 1 long before its first IN token.
++ * A recorder that stops reading without going back to alt 0 (a packet waiting > 20 ms: a stall, counted) leaves
++ * the ring full (a gap, faded); when it reads again the old frames go on and a crossfaded skip brings the latency
++ * back (uac_packet). (A stall used to stop the feed and re-prime: silence, two hard steps.) */
+ #if FELUCCA_UAC_OUT
+ static void uo_service(void)                            /* an EP4 OUT packet into the ring (TIMER5, nested too) */
+ {
+@@ -1487,6 +1602,28 @@ static __attribute__((noinline)) void uac_play(int32_t *out, uint32_t n, uint32_
+ }
+ #endif
+ 
++/* a poll found the queued packet still waiting for its IN token */
++static void uac_waiting(void)
++{
++    if (uac.wait < 255u && ++uac.wait == 40u && uac.flowing)
++        uac.stalls++;                                   /* (the ring stays fed: full, a gap; uac_ring_full) */
++}
++
++/* the queued packet went (or none was queued yet): the next one into ep4tx; returns its frames */
++static uint32_t uac_next(void)
++{
++    if (uac.queued) {
++        uac.flowing = 1;
++        if (uac.wait >= 5u)
++            uac.late++;                                 /* a host gap: >= 2.5 ms (a packet a ms: 2 polls) */
++        if (uac.wait > uac.wait_max)
++            uac.wait_max = uac.wait;
++    }
++    uac.queued = 1;
++    uac.wait = 0;
++    return uac_packet(ep4tx);
++}
++
+ static void uac_service(void)
+ {
+     uint32_t csr, n;
+@@ -1499,20 +1636,12 @@ static void uac_service(void)
+     sie_wr(S_INDEX, 4);
+     csr = sie_rd(S_TXCSR1);
+     if (csr & 0x01u) {                                  /* still queued */
+-        if (uac.wait < 255u && ++uac.wait == 40u && uac.flowing) {
+-            uac.flowing = 0;
+-            uac.stalls++;
+-        }
++        uac_waiting();
+         return;
+     }
+-    if (uac.queued) {
+-        if (csr & 0x04u)
+-            uac.missed++;                               /* UnderRun: an IN token found nothing queued */
+-        uac.flowing = 1;
+-    }
+-    uac.queued = 1;
+-    uac.wait = 0;
+-    n = uac_packet(ep4tx);
++    if (uac.queued && (csr & 0x04u))
++        uac.missed++;                                   /* UnderRun: an IN token found nothing queued */
++    n = uac_next();
+     fm1_usb_ep4_send(ep4tx, n * 4u);
+     sie_wr(S_TXCSR1, 0x01);                             /* TxPktRdy (and UnderRun cleared) */
+ }
+diff --git a/docs/EXPERIMENTAL.md b/docs/EXPERIMENTAL.md
+index 9156243..31d94e9 100644
+--- a/docs/EXPERIMENTAL.md
++++ b/docs/EXPERIMENTAL.md
+@@ -22,8 +22,9 @@ by 1000 each time, `late=`, `rejected=` and `faults=` stay 0 (on a unit that mis
+ ## Expanded flash: `chip/fm1_flash_ext.h`
+ 
+ For a larger part soldered in place of the stock SOIC-8 flash. Done: size from the JEDEC id, the range check for the
+-room above the stock 1 MiB, a host test (`tests/flash_ext_test.c`). Not done: hooking it into the erase/program
+-entry points of `fm1_flash.h`, 4-byte addressing above 16 MiB.
++room above the stock 1 MiB, a host test (`tests/flash_ext_test.c`). The runtime driver accepts an explicit physical capacity and application write
++regions up to 16 MiB ([configuration](FLASH.md#replacement-flash-parts)); JEDEC discovery does not automatically
++widen write permissions. Not done: hardware qualification and 4-byte addressing above 16 MiB.
+ Unknown: how much flash the XIP window maps, the quad-enable bit of other vendors' parts. First test: read the
+ JEDEC id of a swapped part and check that the stock layout still boots.
+ 
+diff --git a/docs/FLASH.md b/docs/FLASH.md
+new file mode 100644
+index 0000000..2a3f67f
+--- /dev/null
++++ b/docs/FLASH.md
+@@ -0,0 +1,157 @@
++# Flash access
++
++`chip/fm1_flash.h` provides runtime SPI NOR access. Its RAM routines temporarily
++switch off the SFC/XIP mapping; normal firmware must use the `fl_*` wrappers.
++The application must copy `.ram_text` into RAM before calling them, initialize
++TIMER4, and provide RAM buffers. The example linker script and startup show this.
++
++## Configure an application's regions
++
++Define configuration before the first inclusion of `fm1_flash.h` (or
++`fm1_clock.h`, which includes it):
++
++```c
++/* All offsets are physical flash offsets; high bounds are exclusive. */
++#define FM1_FLASH_WRITE_REGIONS(X) \
++    X(0x97000u, 0xB0000u)          /* application data */
++#include "fm1_flash.h"
++```
++
++An erase must fit wholly within one region. A write is checked page by page
++(each 256-byte page, or the part of it written, within one region), all before
++the first page is programmed, so a write may run across regions that touch.
++An empty `FM1_FLASH_WRITE_REGIONS(X)` allows reads only. Regions must be
++constant expressions: no partition table or callback may be fetched from XIP
++while it is disabled. The physical-capacity check always applies, including
++when firmware supplies the older `FL_RANGE_OK(off, n)` override. If both are
++specified, `FL_RANGE_OK` takes precedence.
++
++For source compatibility, omitting both selects the former Felucca layout:
++
++| Physical offsets | Existing use |
++| --- | --- |
++| `0x93000..0x97000` | Extra data |
++| `0x97000..0xE0000` | Main store |
++| `0xE0000..0xE5000` | OTA staging |
++| `0xE5000..0xE7000` | Autosave |
++| `0xE7000..0xFC000` | Extra data |
++| `0xFC000..0xFF000` | Globals |
++
++The legacy `FL_DATA_*`, `FL_GLOB_*`, `FL_AUTO_*`, `FL_OTA_*`, `FL_XDATA*`,
++`FL_STORE_OK` and `FL_XDATA_OK` names remain available in `fm1_flash_policy.h`.
++They do not add write permissions when an application supplies its own policy.
++
++The updater has a separate, unchanged write policy: application sectors
++`0x4000..0x97000` and update records `0xE0000..0xFC000`. Changing runtime data
++regions does not change what the updater overwrites or preserves. Its app image
++ends below `0x93000`, but it can erase the rest of the containing application
++window. In the extra-data regions, keep bytes `0xF00..0xF07` of every 4 KiB sector
++erased (or unlike an update record): the loader searches there for records to
++clear. Boot head, OTA layout and loader compatibility remain board contracts;
++an application's region list must respect them.
++
++## API and errors
++
++| Function | Behavior |
++| --- | --- |
++| `fl_jedec()` | JEDEC ID; `0` if access is refused or the XIP mode is unsupported |
++| `fl_status()` | SR1 and SR2; `UINT32_MAX` on refusal/unsupported mode |
++| `fl_uid(dst)` | 16 UID bytes into RAM; enabled by defining `FL_UID` |
++| `fl_read(off, dst, n)` | Raw physical bytes, including the boot head; 256-byte interrupt-masked chunks |
++| `fl_write(off, src, n)` | Programs page-sized chunks; does not erase |
++| `fl_erase4k(off, &took_us)` | Erases one aligned 4 KiB sector; timing destination must be in RAM |
++| `fl_plain_window_init()` | Configures unencrypted XIP data reads and invalidates cached data; returns status |
++| `fl_verify_xip(off, ref, n)` | Compares a mapped plain-data range against RAM; `0` on match, negative mismatch position otherwise |
++
++Integer operations return `0` on success. Errors are `FL_ERR_RANGE` (-1),
++`FL_ERR_MODE` (-2), `FL_ERR_WEL` (-3), `FL_ERR_TIMEOUT` (-4), `FL_ERR_BUSY` (-5),
++and `FL_ERR_BUFFER` (-6). Verification's historical negative mismatch result
++shares the error-code space; use it as a success/failure check.
++
++The complete read/write range and buffer are checked before the first chunk.
++Invalid ranges, arithmetic wraparound and buffers outside on-chip RAM are
++rejected. A zero-length read/write returns `0` without checking its range or
++buffer (`fl_write(off, NULL, 0)` as before); no flash transaction occurs. A later hardware failure or CPU1 job can still stop
++a multi-page operation after earlier pages changed: these operations are not
++atomic storage transactions. Applications retain responsibility for journals,
++checksums and power-loss recovery of their own data.
++
++Every transaction saves and restores the caller's full ICFG value, including
++when interrupts were already disabled. `irq_save` clears ICFG bits 8 and 9:
++bit 8 alone (the SDK's `local_irq_save`) leaves priority-7 sources running, and
++their handlers may fetch from XIP while it is off. `fl_plain_window_init()` follows the same
++rule. Wrappers release the mask between chunks, allowing input/USB service.
++Call these blocking APIs from the main loop, after arranging audio silence where
++necessary; sector erase can take hundreds of milliseconds.
++
++## CPU1 and RAM-only execution
++
++The driver rejects access before changing SFC or flash pins unless:
++
++- The caller is CPU0 with global interrupts masked: ICFG bit 8 (`irq_save`, the
++  SDK's `local_irq_save`) or bit 9 (`cli`) clear, as the SDK's `cpu_irq_disabled`.
++- In a build with the second core (`FM1_CPU1`, defined before the first BSP
++  header): CPU1 is held/off, or the BSP worker has acknowledged its RAM-only idle
++  state. A build without it never starts CPU1 and does not check it.
++
++`fm1_cpu1_run()` revokes idle permission before publishing a job. The RAM worker
++publishes idle after the job's final barrier and before publishing completion,
++so a following dispatch cannot be overwritten by a late idle acknowledgement.
++A busy or unknown worker causes `FL_ERR_BUSY`; the driver neither aborts a job
++nor waits indefinitely. Arrange a job-free interval, then retry. The loader
++holds CPU1 and clears ICFG bit 8 at entry, including when entered directly
++through SPL/ROM.
++
++The BSP uses a single compilation unit. Include the flash driver, CPU1 worker
++and stop helper in that same unit so they share their access state. Custom CPU1
++workers are refused while running; they need an equivalent RAM-only idle
++protocol before integration. The BSP worker leaves its interrupt bank disabled;
++custom interrupts or DMA that fetch from flash must also be quiescent. Faults,
++undocumented silicon behavior and failed flash hardware still require hardware
++qualification; the software protocol does not establish those guarantees.
++
++Low-level `fl_*_ram` entry points remain for the RAM loader and established
++callers. Their arguments/results must be in RAM, CPU0 IRQs must already be
++masked, and calls from XIP must use `FL_FAR`. They apply the same CPU1 gate and
++range/buffer checks as the wrappers. Never bypass the gate by calling `fl_enter`
++or manipulating its state from application code.
++
++## Replacement flash parts
++
++`FM1_FLASH_SIZE` defaults to 1 MiB. For a physically verified replacement, set
++its capacity (at most 16 MiB for the driver's three-byte addresses) and explicitly
++grant its extra region with `FM1_FLASH_WRITE_REGIONS`. For example:
++
++```c
++#define FM1_FLASH_SIZE 0x400000u
++#define FM1_FLASH_WRITE_REGIONS(X) X(0x100000u, 0x400000u)
++#include "fm1_flash.h"
++```
++
++`fm1_flash_size_from_jedec()` in `fm1_flash_ext.h` can check the detected capacity
++against the build's configuration before permitting writes. Discovery does not
++automatically widen permissions. Vendor quad-enable handling and replacement
++parts remain unqualified; this does not add four-byte addressing.
++
++Physical SPI capacity and mapped XIP capacity are separate. `FM1_FLASH_XIP_SIZE`
++defaults to 1 MiB even on larger parts. Raw reads/programs work within the
++configured physical capacity; cache invalidation is clipped to the declared
++mapping. Do not increase the XIP limit without measuring the hardware mapping.
++`FM1_FLASH_PLAIN_LO` and `FM1_FLASH_PLAIN_HI` select the unencrypted data window
++(default `0x93000..0x100000`); they must exclude executable/encrypted content.
++XIP verification is restricted to that declared window.
++
++## Verification
++
++```sh
++tests/run_flash_tests.sh
++JIELI_TOOLCHAIN=/path/to/toolchain python3 tests/check_flash_target.py
++```
++
++Host tests exercise default/custom/read-only/loader/expanded policies, whole-range
++rejection, page splitting, buffer bounds, nested interrupt restoration, busy CPU1
++refusal, and error exits. The target check builds/links the safe and CPU1 examples,
++fallback mode, an expanded-flash configuration with UID, and the loader. It
++checks flash RAM routines for calls and direct branches into XIP and confirms
++that the loader lives in RAM. These checks do not replace on-device erase/read/
++write, interrupt-state and simultaneous audio/CPU1 validation.
+diff --git a/examples/hwtest/hwtest.c b/examples/hwtest/hwtest.c
+index 55f5c0f..e5fa814 100644
+--- a/examples/hwtest/hwtest.c
++++ b/examples/hwtest/hwtest.c
+@@ -164,18 +164,7 @@ static int ota_prog(uint32_t off, const void *p, uint32_t n)
+ }
+ static int ota_fread(uint32_t off, void *p, uint32_t n)
+ {
+-    uint8_t *d = p;
+-    while (n) {                                 /* 256-byte windows with interrupts off */
+-        uint32_t k = n > 256u ? 256u : n, f = irq_save();
+-        int rc = FL_FAR(fl_read_ram)(off, d, k);
+-        irq_restore(f);
+-        if (rc)
+-            return rc;
+-        off += k;
+-        d += k;
+-        n -= k;
+-    }
+-    return 0;
++    return fl_read(off, p, n);
+ }
+ static void ota_show(uint32_t step, int32_t code)   /* the steps as a bar across the bottom; red on a failure */
+ {
+@@ -384,9 +373,7 @@ static void app_main(void)
+     int32_t knob = 0, batt = 0;
+     uint32_t knob_w = ~0u, batt_w = ~0u;            /* the bars' widths on the screen (~0: not drawn yet) */
+     {
+-        uint32_t f = irq_save();
+-        flash_ok = FL_FAR(fl_jedec_ram)() == 0x856014u;   /* the 1 MiB part every FM-1 has */
+-        irq_restore(f);
++        flash_ok = fl_jedec() == 0x856014u;       /* the stock 1 MiB part */
+         if (flash_ok)
+             ota_boot_cleanup();                 /* what an interrupted update left behind */
+     }
+diff --git a/loader/loader.c b/loader/loader.c
+index 763b7e5..afbff33 100644
+--- a/loader/loader.c
++++ b/loader/loader.c
+@@ -110,6 +110,10 @@ void ldr_cstart(void)
+     uint32_t *p;
+     ldr_record_clear();                             /* first thing: a crash below cannot loop through a
+                                                      * warm reset; resume after power loss uses the flash record */
++    FM1_FLASH_ICFG_WRITE(FM1_FLASH_ICFG_READ() & ~0x100u);   /* crt0_ldr.S's cli cleared bit 9; bit 8 too, whatever
++                                                     * the SPL left: the flash gate (fm1_flash_access.h) and the
++                                                     * loader's direct fl_*_ram calls, interrupts off throughout */
++    fm1_cpu1_stop();                                /* also cover direct SPL/ROM entry */
+     for (p = _bss_start; p < _bss_end; p++)
+         *p = 0;
+     ldr_main();
+diff --git a/tests/check_flash_target.py b/tests/check_flash_target.py
+new file mode 100644
+index 0000000..19631e8
+--- /dev/null
++++ b/tests/check_flash_target.py
+@@ -0,0 +1,97 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MPL-2.0
++# Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++"""Build/link the BSP examples and loader; audit RAM-only flash/CPU1 code.
++
++JIELI_TOOLCHAIN=/path/to/toolchain python3 tests/check_flash_target.py
++Uses Docker on macOS/non-x86 Linux (override JIELI_DOCKER=0 or 1).
++Artifacts live in a temporary directory, removed after the audit.
++"""
++import os
++from pathlib import Path
++import platform
++import re
++import shlex
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++TC = Path(os.environ["JIELI_TOOLCHAIN"]).expanduser().resolve()
++DOCKER = os.environ.get("JIELI_DOCKER", "0" if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64") else "1") == "1"
++
++with tempfile.TemporaryDirectory(prefix="fm1-flash-target-") as tmp:
++    out = Path(tmp)
++    work = "/work" if DOCKER else str(ROOT)
++    dest = "/out" if DOCKER else str(out)
++    tc = "/opt/jieli" if DOCKER else str(TC)
++    commands = []
++
++    def command(*args):
++        commands.append(shlex.join(map(str, args)))
++
++    cc = [f"{tc}/pi32v2/bin/clang", "-target", "pi32v2"]
++    flags = ["-Os", "-ffunction-sections", "-fno-builtin", "-Wall", "-Werror", "-Wno-unused-function", "-Ichip", "-Iboards/fm1"]
++    for src, name in [("chip/crt0.S", "crt0"), ("chip/fm1_vec.S", "vec"), ("chip/fm1_isr.S", "isr"),
++                      ("chip/fm1_cpu1.S", "cpu1-entry"), ("loader/crt0_ldr.S", "ldr-start")]:
++        command(*cc, "-c", src, "-o", f"{dest}/{name}.o")
++    for name, opts in [("safe", []), ("cpu1", ["-DHWTEST_EXPERIMENTAL=1"]),
++                       ("fallback", ["-DHWTEST_EXPERIMENTAL=1", "-DFM1_CPU1_FALLBACK=1"]),
++                       ("expanded", ["-DFM1_FLASH_SIZE=0x400000u", "-DFL_UID=1",
++                                     "-DFM1_FLASH_WRITE_REGIONS(X)=X(0x100000u,0x400000u)"])]:
++        command(*cc, *flags, *opts, "-c", "examples/hwtest/hwtest.c", "-o", f"{dest}/{name}.o")
++        extra = [f"{dest}/cpu1-entry.o"] if name in ("cpu1", "fallback") else []
++        command(f"{tc}/pi32v2/bin/ld", "-T", "examples/hwtest/app.ld",
++                f"{dest}/crt0.o", f"{dest}/vec.o", f"{dest}/isr.o", *extra,
++                f"{dest}/{name}.o", "-o", f"{dest}/{name}.elf")
++        command(f"{tc}/common/bin/objdump", "-d", "-mcpu=r3", "-mattr=+fprev1", "-j", ".ram_text", f"{dest}/{name}.elf")
++        commands[-1] += f" > {shlex.quote(f'{dest}/{name}.dis')}"
++    command(*cc, *flags, "-c", "loader/loader.c", "-o", f"{dest}/loader.o")
++    command(f"{tc}/pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", "loader/loader.ld",
++            f"{dest}/ldr-start.o", f"{dest}/loader.o", "-o", f"{dest}/loader.elf")
++    command(f"{tc}/common/bin/objdump", "-h", f"{dest}/loader.elf")
++    commands[-1] += f" > {shlex.quote(f'{dest}/loader.sections')}"
++    command(f"{tc}/common/bin/objdump", "-d", "-mcpu=r3", "-mattr=+fprev1", f"{dest}/loader.elf")
++    commands[-1] += f" > {shlex.quote(f'{dest}/loader.dis')}"
++    script = "set -eu\n" + "\n".join(commands)
++    if DOCKER:
++        run = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{ROOT}:/work:ro",
++               "-v", f"{TC}:/opt/jieli:ro", "-v", f"{out}:/out", "-w", work,
++               "debian:bookworm-slim", "/bin/sh", "-c", script]
++    else:
++        run = ["/bin/sh", "-c", script]
++    subprocess.run(run, cwd=ROOT, check=True)
++    for name in ("safe", "cpu1", "fallback", "expanded"):
++        dis = (out / f"{name}.dis").read_text()
++        current = ""
++        found = set()
++        for line in dis.splitlines():
++            match = re.match(r"^([A-Za-z_][\w.$]*):$", line)
++            if match:
++                current = match[1]
++                if current.startswith("fl_"):
++                    found.add(current)
++            if re.search(r"\bcall\b", line):
++                # The RAM worker calls only the supplied job, with XIP on.
++                assert current == "fm1_cpu1_main" and re.search(r"\bcall\s+r\d+", line), line
++            if re.search(r"\b(?:call|goto)\b", line):
++                target = re.search(r": ([0-9a-f]+) >", line)
++                if target:
++                    assert 0x1C00000 <= int(target[1], 16) < 0x1C80000, line
++        assert {"fl_jedec_ram", "fl_status_ram", "fl_erase4k_ram", "fl_prog_ram", "fl_read_ram"} <= found, found
++        if name == "expanded":
++            assert "fl_uid_ram" in found
++        print(f"{name}: linked; flash RAM routines contain no calls or direct XIP branches")
++    sections = set()
++    for line in (out / "loader.sections").read_text().splitlines():
++        m = re.match(r"\s*\d+\s+(\.\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
++        if m and int(m[2], 16) and m[1] in (".text", ".bss"):
++            start, size = int(m[3], 16), int(m[2], 16)
++            assert 0x1C00000 <= start and start + size <= 0x1C80000, line
++            sections.add(m[1])
++    assert sections == {".text", ".bss"}, sections
++    for line in (out / "loader.dis").read_text().splitlines():
++        if re.search(r"\b(?:call|goto)\b", line):
++            target = re.search(r": ([0-9a-f]+) >", line)
++            if target:
++                assert 0x1C00000 <= int(target[1], 16) < 0x1C80000, line
++    print("loader: linked entirely in RAM; no direct calls/branches into XIP")
+diff --git a/tests/flash_driver_test.c b/tests/flash_driver_test.c
+new file mode 100644
+index 0000000..1db59cd
+--- /dev/null
++++ b/tests/flash_driver_test.c
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio) */
++/* Actual low-level driver, with register/CPU primitives replaced. Verify that
++ * invalid requests and unsafe contexts return before touching the bus. */
++#include <stdint.h>
++#ifndef FM1_CPU1
++#define FM1_CPU1 1
++#endif
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static uint32_t cfg, core, c1, syncs, flushes;
++static uint32_t regs[9];
++static uint8_t enc;
++static volatile uint32_t *reg32(uint32_t a)
++{
++    switch (a) {
++    case 0x40200u: return &regs[0]; /* SFC */
++    case 0x11C00u: return &regs[1]; /* SPI */
++    case 0x5101Cu: return &regs[2]; /* pin mapping */
++    case 0x500C0u: return &regs[3]; /* CS */
++    case 0x500C8u: return &regs[4]; /* direction */
++    case 0x1EEE008u: return &regs[5]; /* cache */
++    case 0x10804u: return &regs[6]; /* timer */
++    case 0x40308u: return &regs[7]; /* encryption high */
++    case 0x4030Cu: return &regs[8]; /* encryption low */
++    default: fprintf(stderr, "unexpected register access: %x\n", a); abort();
++    }
++}
++#define REG32(a) (*reg32(a))
++#define FM1_FLASH_REG8(a) enc
++#define FM1_FLASH_FLUSHINV(a) ((void)(a), (void)++flushes)
++#define FM1_FLASH_ICFG_READ() cfg
++#define FM1_FLASH_ICFG_WRITE(v) (cfg = (v))
++#define FM1_FLASH_SYNC() ((void)++syncs)
++#define FM1_FLASH_CORE() core
++#define FM1_FLASH_C1_CON c1
++#define FL_UID 1
++/* Mach-O does not accept the target's ELF section name. */
++#define RAMFN __attribute__((noinline))
++#include "fm1_flash.h"
++
++static unsigned checks, fails;
++#define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); fails++; } } while (0)
++#define RAM(p) ((uint8_t *)(uintptr_t)(p))
++#define TOOK ((uint32_t *)RAM(0x1C10000u))
++
++static void reset(void)
++{
++    unsigned i;
++    for (i = 0; i < 9; i++) regs[i] = 0x12300000u + i;
++    regs[5] = 0x4000u;
++    enc = 0xA1u;
++    cfg = core = c1 = syncs = flushes = fm1_flash_cpu1_idle = 0;
++}
++
++static void refused(int expected)
++{
++    uint32_t before[9], state = cfg;
++    uint8_t before_enc = enc;
++    memcpy(before, regs, sizeof before);
++    CHECK(fl_erase4k_ram(0x97000u, TOOK) == expected);
++    CHECK(fl_prog_ram(0x97000u, RAM(0x1C20000u), 16, TOOK) == expected);
++    CHECK(fl_read_ram(0, RAM(0x1C20000u), 16) == expected);
++    CHECK(fl_uid_ram(RAM(0x1C20000u)) == expected);
++    CHECK(fl_jedec_ram() == 0);
++    CHECK(fl_status_ram() == UINT32_MAX);
++    CHECK(memcmp(before, regs, sizeof before) == 0 && enc == before_enc);
++    CHECK(cfg == state && flushes == 0);
++}
++
++int main(void)
++{
++    uint32_t before[9];
++    unsigned i;
++    reset(); cfg = 0x300u;
++    refused(FL_ERR_BUSY); /* IRQs still enabled (bits 8 and 9) */
++    reset(); core = 1;
++    refused(FL_ERR_BUSY); /* wrong core */
++    reset(); c1 = 8;
++    refused(FL_ERR_BUSY); /* CPU1 running with no idle acknowledgement */
++    CHECK(fl_plain_window_init() == FL_ERR_BUSY && enc == 0xA1u);
++    reset(); regs[0] = 6u << 8;
++    refused(FL_ERR_MODE); /* unsupported XIP mode */
++    reset();
++    memcpy(before, regs, sizeof before);
++    CHECK(fl_erase4k_ram(0x97001u, TOOK) == FL_ERR_RANGE);
++    CHECK(fl_erase4k_ram(0x4000u, TOOK) == FL_ERR_RANGE);
++    CHECK(fl_erase4k_ram(0x97000u, 0) == FL_ERR_BUFFER);
++    CHECK(fl_prog_ram(0x970F0u, RAM(0x1C20000u), 17u, TOOK) == FL_ERR_RANGE);
++    CHECK(fl_prog_ram(0x97000u, RAM(0x1C20000u), 0u, TOOK) == FL_ERR_RANGE);
++    CHECK(fl_prog_ram(0x97000u, RAM(0x1C20000u), 257u, TOOK) == FL_ERR_RANGE);
++    CHECK(fl_prog_ram(0x97000u, RAM(0x2000000u), 16u, TOOK) == FL_ERR_BUFFER);
++    CHECK(fl_prog_ram(0x97000u, RAM(0x1C20000u), 16u, 0) == FL_ERR_BUFFER);
++    CHECK(fl_read_ram(0xFFFFFu, RAM(0x1C20000u), 2u) == FL_ERR_RANGE);
++    CHECK(fl_read_ram(UINT32_MAX, RAM(0x1C20000u), 2u) == FL_ERR_RANGE);
++    CHECK(fl_read_ram(0, RAM(0x1C7FFFFu), 2u) == FL_ERR_BUFFER);
++    CHECK(fl_uid_ram(RAM(0x1C7FFFFu)) == FL_ERR_BUFFER);
++    CHECK(memcmp(before, regs, sizeof before) == 0 && flushes == 0);
++    for (i = 0; i < 2; i++) {
++        uint32_t state = i ? 0x5B5u : 0x4B5u;
++        reset(); cfg = state;
++        CHECK(fl_plain_window_init() == 0 && cfg == state);
++        CHECK(enc == 0xA3u && regs[8] == FL_XIP(FM1_FLASH_PLAIN_LO));
++        CHECK(regs[7] == (FM1_FLASH_PLAIN_HI == FM1_FLASH_XIP_SIZE ?
++                          0x07FFFFFFu : FL_XIP(FM1_FLASH_PLAIN_HI) - 1u));
++        CHECK(flushes == (FM1_FLASH_PLAIN_HI - FM1_FLASH_PLAIN_LO) / 32u);
++    }
++    reset();
++    fl_inval(FM1_FLASH_XIP_SIZE, 4096u);
++    CHECK(flushes == 0);
++    fl_inval(FM1_FLASH_XIP_SIZE - 32u, 4096u);
++    CHECK(flushes == 1); /* clip invalidation to the mapped capacity */
++    printf("flash driver: %u checks, %u failures\n", checks, fails);
++    return fails != 0;
++}
+diff --git a/tests/flash_test.c b/tests/flash_test.c
+new file mode 100644
+index 0000000..37d75e6
+--- /dev/null
++++ b/tests/flash_test.c
+@@ -0,0 +1,243 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio) */
++/* Actual policy, IRQ/CPU1 gate and wrapper code with a simulated RAM driver.
++ * Run in default, custom-region, loader-override and expanded-capacity modes;
++ * tests/run_flash_tests.sh also checks invalid configurations. */
++#include <stdint.h>
++#ifndef FM1_CPU1
++#define FM1_CPU1 1
++#endif
++#include <stdio.h>
++
++#if TEST_LAYOUT == 1
++#define FM1_FLASH_WRITE_REGIONS(X) X(0x98000u, 0x99000u) X(0x9A000u, 0x9B000u)
++#elif TEST_LAYOUT == 2
++#define FL_RANGE_OK(off, n) (FL_IN(off, n, 0x4000u, 0x97000u) || FL_IN(off, n, 0xE0000u, 0xFC000u))
++#elif TEST_LAYOUT == 3
++#define FM1_FLASH_SIZE 0x400000u
++#define FM1_FLASH_WRITE_REGIONS(X) X(0x100000u, 0x400000u)
++#elif TEST_LAYOUT == 4
++#define FM1_FLASH_WRITE_REGIONS(X)
++#endif
++#include "fm1_flash_policy.h"
++
++static uint32_t cfg, core, c1, syncs;
++#define FM1_FLASH_ICFG_READ() cfg
++#define FM1_FLASH_ICFG_WRITE(v) (cfg = (v))
++#define FM1_FLASH_SYNC() ((void)++syncs)
++#define FM1_FLASH_CORE() core
++#define FM1_FLASH_C1_CON c1
++#include "fm1_flash_access.h"
++
++static unsigned calls, fail_at;
++static uint32_t seen_off[8], seen_n[8];
++static uintptr_t seen_buf[8];
++static int transact(uint32_t off, const void *p, uint32_t n)
++{
++    if (!fm1_flash_access_ok()) return FL_ERR_BUSY;
++    if (calls < 8) {
++        seen_off[calls] = off; seen_n[calls] = n; seen_buf[calls] = (uintptr_t)p;
++    }
++    calls++;
++    return fail_at == calls ? FL_ERR_TIMEOUT : 0;
++}
++static int fl_prog_ram(uint32_t off, const uint8_t *p, uint32_t n, uint32_t *took)
++{ (void)took; return transact(off, p, n); }
++static int fl_read_ram(uint32_t off, uint8_t *p, uint32_t n)
++{ return transact(off, p, n); }
++static int fl_erase4k_ram(uint32_t off, uint32_t *took)
++{ return transact(off, took, 4096); }
++static uint32_t fl_jedec_ram(void)
++{ return transact(0, 0, 0) ? 0 : 0x856014u; }
++static uint32_t fl_status_ram(void)
++{ return transact(0, 0, 0) ? UINT32_MAX : 0; }
++#define FL_UID 1
++static int fl_uid_ram(uint8_t *p) { return transact(0, p, 16); }
++#define FL_FAR(fn) (fn)
++#define FL_XIP(off) (0x02000000u + (off) - 0x4000u)
++#include "fm1_flash_api.h"
++
++static unsigned checks, fails;
++#define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); fails++; } } while (0)
++#define RAM(p) ((uint8_t *)(uintptr_t)(p))
++
++static void reset(void)
++{
++    calls = fail_at = core = c1 = syncs = 0;
++    cfg = 0x7B5u;                                   /* both interrupt enables set (bits 8 and 9) */
++    fm1_flash_cpu1_idle = 0;
++}
++
++static void policy(void)
++{
++    CHECK(!FL_IN(0x90000u, 1u, 0xA0000u, 0x90000u));
++    CHECK(!FL_READ_OK(UINT32_MAX, 2u));
++    CHECK(FL_READ_OK(FM1_FLASH_SIZE, 0u));
++    CHECK(!FL_READ_OK(FM1_FLASH_SIZE, 1u));
++    CHECK(!FL_READ_OK(FM1_FLASH_SIZE - 1u, 2u));
++    CHECK(FL_RAM_OK(RAM(0x1C00000u), 0x80000u));
++    CHECK(FL_RAM_OK(RAM(0x1C80000u), 0u));
++    CHECK(!FL_RAM_OK(RAM(0x1C7FFFFu), 2u));
++    CHECK(!FL_RAM_OK(RAM(0x2000000u), 1u));
++    CHECK(!FL_RAM_OK(RAM(UINTPTR_MAX), 2u));
++    CHECK(!FL_WRITE_OK(FM1_FLASH_SIZE, 1u));
++#if TEST_LAYOUT == 0
++    CHECK(FL_WRITE_OK(0x97000u, 0x49000u));
++    CHECK(FL_WRITE_OK(FL_OTA_LO, FL_OTA_HI - FL_OTA_LO));
++    CHECK(FL_WRITE_OK(FL_AUTO_LO, FL_AUTO_HI - FL_AUTO_LO));
++    CHECK(FL_WRITE_OK(0xFC000u, 0x3000u));
++    CHECK(!FL_WRITE_OK(0xFFFFFu, 1u));
++    CHECK(!FL_WRITE_OK(0x4000u, 4096u));
++#elif TEST_LAYOUT == 1
++    CHECK(FL_WRITE_OK(0x98000u, 4096u));
++    CHECK(!FL_WRITE_OK(0x98FFFu, 2u));
++    CHECK(!FL_WRITE_OK(0x98000u, 0x3000u));
++    CHECK(!FL_WRITE_OK(FL_OTA_LO, 1u));
++#elif TEST_LAYOUT == 2
++    CHECK(FL_WRITE_OK(0x4000u, 0x93000u));
++    CHECK(!FL_WRITE_OK(0x97000u, 4096u));
++    CHECK(FL_WRITE_OK(0xE0000u, 0x1C000u));
++    CHECK(!FL_WRITE_OK(0xFC000u, 1u));
++#elif TEST_LAYOUT == 3
++    CHECK(FL_WRITE_OK(0x100000u, 0x300000u));
++    CHECK(!FL_WRITE_OK(0xFFFFFu, 1u));
++    CHECK(!FL_PLAIN_OK(0x100000u, 1u)); /* capacity does not extend XIP */
++#else
++    CHECK(!FL_WRITE_OK(0x98000u, 1u));
++    CHECK(!FL_WRITE_OK(FL_OTA_LO, 1u));
++#endif
++}
++
++/* a write across regions that touch: checked page by page before the first, as fl_prog_ram checks each page */
++static void spans(void)
++{
++#if TEST_LAYOUT == 0
++    reset();
++    CHECK(fl_write(0xE6F00u, RAM(0x1C10000u), 0x200u) == 0 && calls == 2);    /* AUTO -> XDATA1 at 0xE7000 */
++    CHECK(seen_off[0] == 0xE6F00u && seen_off[1] == 0xE7000u);
++    reset();
++    CHECK(fl_write(0x96F80u, RAM(0x1C10000u), 0x100u) == 0 && calls == 2);    /* XDATA0 -> store at 0x97000 */
++    reset();
++    CHECK(fl_write(0x92F00u, RAM(0x1C10000u), 0x200u) == FL_ERR_RANGE && calls == 0);   /* the app area: no page */
++    CHECK(fl_write(0xFEF00u, RAM(0x1C10000u), 0x200u) == FL_ERR_RANGE && calls == 0);   /* past the globals */
++#elif TEST_LAYOUT == 1
++    reset();
++    CHECK(fl_write(0x98F00u, RAM(0x1C10000u), 0x200u) == FL_ERR_RANGE && calls == 0);   /* a gap: no page */
++#endif
++}
++
++static void locking(void)
++{
++    const uint32_t states[] = {0u, 0x100u, 0x200u, 0x300u, 0x5B5u, 0x4B5u, 0x7B5u, UINT32_MAX};
++    unsigned i;
++    for (i = 0; i < sizeof states / sizeof states[0]; i++) {
++        uint32_t outer, inner;
++        reset(); cfg = states[i];
++        outer = irq_save();
++        CHECK(outer == states[i]);
++        CHECK(cfg == (states[i] & ~0x300u));
++        inner = irq_save();
++        CHECK(inner == cfg);
++        irq_restore(inner);
++        CHECK(cfg == (states[i] & ~0x300u));
++        irq_restore(outer);
++        CHECK(cfg == states[i]);
++    }
++    reset();
++    CHECK(!fm1_flash_access_ok()); /* enabled IRQs */
++    cfg &= ~0x200u;
++    CHECK(fm1_flash_access_ok()); /* cli (bit 9) alone: off, as the SDK's cpu_irq_disabled */
++    cfg = 0x7B5u & ~0x100u;
++    CHECK(fm1_flash_access_ok()); /* irq_save (bit 8); CPU1 never started */
++    c1 = 10u;
++    CHECK(fm1_flash_access_ok()); /* CPU1 held */
++    c1 = 8u;
++    CHECK(fm1_flash_access_ok() == !FM1_CPU1); /* unknown/busy CPU1: refused in a build with the second core */
++    fm1_flash_cpu1_idle = 1;
++    CHECK(fm1_flash_access_ok()); /* registered RAM idle */
++    core = 1;
++    CHECK(!fm1_flash_access_ok()); /* CPU1 may not own SFC */
++}
++
++static void wrappers(void)
++{
++    uint32_t off, limit, state;
++    int rc;
++#if TEST_LAYOUT == 0
++    off = 0x970F0u; limit = FL_GLOB_HI;           /* the defaults touch from 0x93000 up to the globals' end */
++#elif TEST_LAYOUT == 1
++    off = 0x980F0u; limit = 0x99000u;
++#elif TEST_LAYOUT == 2
++    off = 0x4000u + 0xF0u; limit = 0x97000u;
++#elif TEST_LAYOUT == 3
++    off = 0x1000F0u; limit = FM1_FLASH_SIZE;
++#else
++    reset();
++    CHECK(fl_write(0x98000u, RAM(0x1C10000u), 1u) == FL_ERR_RANGE);
++    CHECK(calls == 0);
++    return;
++#endif
++    reset(); state = cfg;
++    CHECK(fl_write(off, RAM(0x1C10000u), 600) == 0);
++    CHECK(cfg == state && calls == 4);
++    CHECK(seen_n[0] == 16 && seen_n[1] == 256 && seen_n[2] == 256 && seen_n[3] == 72);
++    CHECK(seen_off[1] == off + 16 && seen_buf[3] == 0x1C10210u);
++    reset(); state = cfg;
++    CHECK(fl_write(limit - 16u, RAM(0x1C10000u), 17u) == FL_ERR_RANGE);
++    CHECK(calls == 0 && cfg == state); /* reject before any page changes */
++    CHECK(fl_write(off, RAM(0x1C7FFFFu), 2u) == FL_ERR_BUFFER);
++    CHECK(fl_write(off, RAM(0x2000000u), 1u) == FL_ERR_BUFFER);
++    CHECK(calls == 0);
++    CHECK(fl_write(off, RAM(0x1C10000u), 0u) == 0 && calls == 0);
++    CHECK(fl_write(off, 0, 0u) == 0 && fl_write(UINT32_MAX, 0, 0u) == 0 && calls == 0);   /* nothing: 0, as before */
++    CHECK(fl_read(off, 0, 0u) == 0 && calls == 0);
++    reset(); cfg &= ~0x100u; state = cfg; fail_at = 2;
++    CHECK(fl_write(off, RAM(0x1C10000u), 600) == FL_ERR_TIMEOUT);
++    CHECK(calls == 2 && cfg == state); /* disabled stays disabled on failure */
++    reset(); c1 = 8;
++#if FM1_CPU1
++    CHECK(fl_write(off, RAM(0x1C10000u), 1u) == FL_ERR_BUSY);
++    CHECK(calls == 0 && cfg == 0x7B5u);
++#else
++    CHECK(fl_write(off, RAM(0x1C10000u), 1u) == 0 && calls == 1); /* no second core in this build */
++    calls = 0;
++#endif
++    fm1_flash_cpu1_idle = 1;
++    CHECK(fl_write(off, RAM(0x1C10000u), 1u) == 0 && calls == 1);
++    reset(); state = cfg;
++    CHECK(fl_read(0x20u, RAM(0x1C10000u), 600) == 0);
++    CHECK(calls == 3 && cfg == state && seen_n[2] == 88 && seen_off[2] == 0x220u);
++    reset();
++    CHECK(fl_read(FM1_FLASH_SIZE - 1u, RAM(0x1C10000u), 2u) == FL_ERR_RANGE);
++    CHECK(fl_read(0, RAM(0x1C7FFFFu), 2u) == FL_ERR_BUFFER);
++    CHECK(calls == 0);
++    fail_at = 2;
++    CHECK(fl_read(0, RAM(0x1C10000u), 600) == FL_ERR_TIMEOUT && calls == 2);
++    CHECK(cfg == 0x7B5u);
++    reset(); state = cfg;
++    rc = fl_erase4k(off & ~0xFFFu, (uint32_t *)RAM(0x1C10000u));
++    CHECK(rc == 0 && calls == 1 && cfg == state);
++#if FM1_CPU1
++    c1 = 8;
++    CHECK(fl_erase4k(off & ~0xFFFu, (uint32_t *)RAM(0x1C10000u)) == FL_ERR_BUSY);
++    CHECK(calls == 1 && cfg == state);
++#endif
++    reset(); cfg &= ~0x100u; state = cfg;
++    CHECK(fl_jedec() == 0x856014u && cfg == state);
++    CHECK(fl_status() == 0 && cfg == state);
++    CHECK(fl_uid(RAM(0x1C10000u)) == 0 && cfg == state);
++#if FM1_CPU1
++    c1 = 8;
++    CHECK(fl_jedec() == 0 && cfg == state);
++    CHECK(fl_status() == UINT32_MAX && cfg == state);
++#endif
++    CHECK(fl_verify_xip(FM1_FLASH_PLAIN_HI - 1u, RAM(0x1C10000u), 2u) == FL_ERR_RANGE);
++    CHECK(fl_verify_xip(FM1_FLASH_PLAIN_LO, RAM(0x2000000u), 1u) == FL_ERR_BUFFER);
++}
++
++int main(void)
++{
++    policy(); locking(); wrappers(); spans();
++    printf("flash layout %d (FM1_CPU1 %d): %u checks, %u failures\n", TEST_LAYOUT, FM1_CPU1, checks, fails);
++    return fails != 0;
++}
+diff --git a/tests/flash_wait_test.c b/tests/flash_wait_test.c
+new file mode 100644
+index 0000000..f4a5a58
+--- /dev/null
++++ b/tests/flash_wait_test.c
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (c) 2026 Julius Vitkauskas */
++/* Host model of chip/fm1_flash_wait.h, the completion wait of fm1_flash.h's erase and page program: a NOR part that
++ * stays busy for a set time after the command (or for ever), TIMER4 advancing with each status read, and the
++ * driver's sequence around the wait (command, fl_wait_issued, then XIP back on). Checks that XIP never comes back
++ * while the part is busy, the return codes at the normal bound, the reset at (and only at) the extended bound, and
++ * the same across the TIMER4 wrap.
++ *
++ *   tests/run_flash_wait_test.sh   (CC, FLASH_TEST_SANITIZE as in run_usb_host_tests.sh)
++ */
++#include <setjmp.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#define RAMINL static inline
++static uint32_t now;                    /* TIMER4: 24 ticks per us */
++static uint32_t ready_at;               /* the tick BUSY clears at */
++static int stuck;                       /* never clears */
++static uint32_t poll_ticks = 24;        /* what one status read costs */
++static uint32_t status_reads;
++static jmp_buf reset_point;
++
++static int part_busy(void) { return stuck || (int32_t)(ready_at - now) > 0; }
++static uint8_t fl_rdsr(uint8_t cmd)
++{
++    uint8_t sr = part_busy() ? 0x03u : 0x00u;   /* BUSY | WEL while the operation runs */
++    (void)cmd;
++    status_reads++;
++    now += poll_ticks;                  /* the read itself takes time; the status is the one at its start */
++    return sr;
++}
++#define T4_CNT now
++static void fl_reset_busy(void) { longjmp(reset_point, 1); }
++#include "../chip/fm1_flash_wait.h"
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
++
++typedef struct { int reset, rc, xip_on_while_busy; uint32_t took, elapsed_us; } result_t;
++
++/* fm1_flash.h's erase / program: T4_CNT read before the command, the command and the cache invalidation, the wait,
++ * then fl_exit (XIP back on) */
++static result_t operation(uint32_t start, uint32_t busy_us, int never, uint32_t normal, uint32_t extended)
++{
++    result_t r = {0, 0, 0, 0xFFFFFFFFu, 0};
++    uint32_t issued;
++    now = start;
++    stuck = never;
++    issued = T4_CNT;
++    now += 24u * 20u;                           /* command bytes and invalidation, before the wait polls */
++    ready_at = issued + 24u * busy_us;
++    if (setjmp(reset_point)) {
++        r.reset = 1;
++        r.xip_on_while_busy = 0;                /* the reset path never reaches fl_exit */
++        r.elapsed_us = (now - issued) / 24u;
++        return r;
++    }
++    r.rc = fl_wait_issued(issued, normal, extended, &r.took);
++    r.xip_on_while_busy = part_busy();         /* fl_exit here: the part must be idle */
++    r.elapsed_us = (now - issued) / 24u;
++    return r;
++}
++
++static void bounds(uint32_t normal, uint32_t extended, uint32_t start)
++{
++    result_t r;
++    r = operation(start, 100u, 0, normal, extended);                 /* quick */
++    CHECK(!r.reset && r.rc == 0 && !r.xip_on_while_busy && r.took >= 100u && r.took <= 102u);
++    r = operation(start, normal - 2u, 0, normal, extended);          /* seen idle by the normal bound */
++    CHECK(!r.reset && r.rc == 0 && !r.xip_on_while_busy && r.took <= normal);
++    r = operation(start, normal + 2u, 0, normal, extended);          /* just past it: late, but only once idle */
++    CHECK(!r.reset && r.rc == FL_ERR_LATE_READY && !r.xip_on_while_busy && r.took > normal);
++    r = operation(start, extended - 3u, 0, normal, extended);        /* just inside the extended bound */
++    CHECK(!r.reset && r.rc == FL_ERR_LATE_READY && !r.xip_on_while_busy && r.took < extended);
++    r = operation(start, 0, 1, normal, extended);                    /* stuck: reset at the extended bound */
++    CHECK(r.reset && r.elapsed_us >= extended && r.elapsed_us <= extended + 2u);
++    r = operation(start, extended + 1000u, 0, normal, extended);     /* would clear later: reset all the same */
++    CHECK(r.reset && r.elapsed_us >= extended && r.elapsed_us <= extended + 2u);
++}
++
++int main(void)
++{
++    uint32_t seed = 12345u, i;
++    CHECK(FL_ERR_LATE_READY == -4);             /* fl_wait_ready's code for a part busy at the bound */
++    bounds(500000u, 2000000u, 1000u);           /* sector erase */
++    bounds(10000u, 50000u, 1000u);              /* page program */
++    bounds(500000u, 2000000u, 0xFFFFFFFFu - 24u * 300000u);   /* TIMER4 wraps during the wait */
++    bounds(10000u, 50000u, 0xFFFFFFFFu - 24u * 5000u);
++    /* any busy time and poll cost: never XIP while busy; reset only with the part busy at or past the extended
++     * bound; 0 exactly when the part was seen idle within the normal bound */
++    for (i = 0; i < 20000u; i++) {
++        uint32_t busy, start, extended = i & 1u ? 2000000u : 50000u, normal = i & 1u ? 500000u : 10000u;
++        result_t r;
++        seed = seed * 1664525u + 1013904223u; busy = seed % (extended + extended / 4u);
++        seed = seed * 1664525u + 1013904223u; start = seed;
++        seed = seed * 1664525u + 1013904223u; poll_ticks = 24u + seed % (24u * 500u);   /* a status read takes at least 1 us (and keeps
++                                                                       * the run quick under sanitizers) */
++        r = operation(start, busy, (seed >> 20) % 50u == 0u, normal, extended);
++        CHECK(!r.xip_on_while_busy);
++        if (r.reset)
++            CHECK(r.elapsed_us >= extended && (stuck || busy >= extended - 500u));
++        else
++            CHECK(r.took >= busy && r.took < extended + 500u &&
++                  r.rc == (r.took <= normal ? 0 : FL_ERR_LATE_READY));
++        if (fails) break;
++    }
++    printf(fails ? "%d failed\n" : "flash_wait: all checks passed (%u status reads)\n",
++           fails ? (unsigned)fails : (unsigned)status_reads);
++    return fails != 0;
++}
+diff --git a/tests/rescue_test.py b/tests/rescue_test.py
+new file mode 100644
+index 0000000..99ee102
+--- /dev/null
++++ b/tests/rescue_test.py
+@@ -0,0 +1,131 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MPL-2.0
++# Copyright (C) 2026 Charles Vestal
++"""tools/fm1_rescue.py's write policy against a simulated FM-1 in the loader: the version whose head the FM-1
++has is chosen, only its app area is written, the head and the data above it are never touched.
++Made-up images stand in for M-VAVE's packages.  python3 tests/rescue_test.py"""
++import os
++import random
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
++import fm1_rescue as r  # noqa: E402
++
++
++class FakeFM1(r.Uboot):
++    """The loader's commands on a 1 MiB bytearray; everything above the transport is the real code."""
++
++    def __init__(self, flash):
++        self.flash = bytearray(flash)
++        self.erased, self.ran = [], False
++
++    def inquiry(self):
++        return "WL82", "UBOOT1.00"
++
++    def start_loader(self, blob):
++        pass
++
++    def chip(self):
++        return 0x980F, 3, 0x856014
++
++    def read(self, addr, n):
++        return bytes(self.flash[addr:addr + n])
++
++    def cmd(self, cmd, args=b""):
++        if cmd == r.CMD_ERASE_SECTOR:
++            a = int.from_bytes(args[:4], "big")
++            self.erased.append(a)
++            self.flash[a:a + r.SECTOR] = b"\xFF" * r.SECTOR
++        return b""
++
++    def write_block(self, cmd, addr, data):
++        assert cmd == r.CMD_WRITE_FLASH
++        self.flash[addr:addr + len(data)] = data
++
++    def run_app(self):
++        self.ran = True
++
++
++def image(seed, end):
++    rnd = random.Random(seed)
++    return bytes(rnd.getrandbits(8) for _ in range(end))
++
++
++V15 = image(15, 0x93000)
++V16 = image(16, 0xA9000)
++PKGS = [("V15", V15), ("V16", V16)]
++
++
++def device(head, rest_seed=1):
++    """an FM-1 with HEAD's bootloader and some other firmware and data after it"""
++    other = bytearray(image(rest_seed, r.FLASH_SIZE))
++    other[:r.WRITE_MIN] = head[:r.WRITE_MIN]
++    return FakeFM1(other)
++
++
++def run(dev, write=True, pkgs=PKGS):
++    with tempfile.TemporaryDirectory() as d:
++        return r.rescue(dev, pkgs, b"", write, d, say=lambda *a, **k: None)
++
++
++def fails(fn, text):
++    try:
++        fn()
++    except r.Fail as e:
++        assert text in str(e), e
++        return
++    raise AssertionError(f"no Fail ({text})")
++
++
++def main():
++    for name, img in PKGS:
++        dev = device(img)
++        before = bytes(dev.flash)
++        assert run(dev) is True and dev.ran
++        end = len(img)
++        assert bytes(dev.flash[:end]) == img, name
++        assert dev.flash[end:] == before[end:], f"{name}: data above the app area touched"
++        assert min(dev.erased) >= r.WRITE_MIN and max(dev.erased) < end, name
++        # the order the packages come in does not matter
++        dev = device(img, 2)
++        assert run(dev, pkgs=PKGS[::-1]) and bytes(dev.flash[:end]) == img
++
++    # V15's head with only V16 given (and the other way round): nothing written
++    for head, pkgs in ((V15, [PKGS[1]]), (V16, [PKGS[0]]), (image(99, 0x4000), PKGS)):
++        dev = device(head)
++        before = bytes(dev.flash)
++        fails(lambda: run(dev, pkgs=pkgs), "not writing")
++        assert bytes(dev.flash) == before and not dev.erased
++
++    # without --write: a check, nothing written
++    dev = device(V16)
++    before = bytes(dev.flash)
++    assert run(dev, write=False) is False and bytes(dev.flash) == before and not dev.erased
++
++    # the sector guard
++    dev = device(V16)
++    sec = b"\0" * r.SECTOR
++    fails(lambda: dev.write_sector(0x3000, sec, 0xA9000), "refusing")
++    fails(lambda: dev.write_sector(0xA9000, sec, 0xA9000), "refusing")
++    fails(lambda: dev.write_sector(0xE0000, sec, 0xE1000), "refusing")
++    dev.write_sector(0xA8000, sec, 0xA9000)
++
++    # the real packages, when they are around (FM1_STOCK_DIR: V15 and V16's .fwsc)
++    sd = os.environ.get("FM1_STOCK_DIR")
++    if sd:
++        import hashlib
++        seen = {}
++        for f in sorted(os.listdir(sd)):
++            if f.endswith(".fwsc"):
++                raw = open(os.path.join(sd, f), "rb").read()
++                n = r.STOCK.get(hashlib.sha256(raw).hexdigest())
++                if n:
++                    seen[n] = len(r.package_flash_image(raw))
++        assert seen.get("V15", 0x93000) == 0x93000 and seen.get("V16", 0xA9000) == 0xA9000, seen
++        print(f"  stock packages: {seen}")
++    print("rescue_test: ok")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_flash_tests.sh b/tests/run_flash_tests.sh
+new file mode 100755
+index 0000000..af42bba
+--- /dev/null
++++ b/tests/run_flash_tests.sh
+@@ -0,0 +1,34 @@
++#!/bin/sh
++# SPDX-License-Identifier: MPL-2.0
++# Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++set -eu
++ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++OUT=$(mktemp -d "${TMPDIR:-/tmp}/fm1-flash-tests.XXXXXX")
++trap 'rm -rf "$OUT"' EXIT HUP INT TERM
++CC=${CC:-cc}
++# FLASH_TEST_SANITIZE= (empty) builds without the sanitizers (on a Mac where ASan hangs at start-up).
++SANITIZE=${FLASH_TEST_SANITIZE--fsanitize=address,undefined}
++for layout in 0 1 2 3 4 0-nocpu1; do
++    cpu1=1
++    case "$layout" in *-nocpu1) layout=${layout%-nocpu1}; cpu1=0 ;; esac
++    "$CC" -std=c99 -Wall -Wextra -Werror -Wno-unused-function -O2 \
++        $SANITIZE -I"$ROOT/chip" -DTEST_LAYOUT="$layout" -DFM1_CPU1="$cpu1" \
++        "$ROOT/tests/flash_test.c" -o "$OUT/flash-$layout"
++    "$OUT/flash-$layout"
++done
++for plain_hi in 0x100000u 0xA0000u; do
++    "$CC" -std=c99 -Wall -Wextra -Werror -Wno-unused-function -Wno-int-to-pointer-cast -O2 \
++        $SANITIZE -I"$ROOT/chip" -DFM1_FLASH_PLAIN_HI="$plain_hi" \
++        "$ROOT/tests/flash_driver_test.c" -o "$OUT/driver"
++    "$OUT/driver"
++done
++for config in '-DFM1_FLASH_SIZE=0x2000000u' '-DFM1_FLASH_SIZE=0x80000u' \
++    '-DFM1_FLASH_XIP_SIZE=0x200000u' '-DFM1_FLASH_PLAIN_LO=0u' \
++    '-DFM1_FLASH_PLAIN_HI=0x92000u'; do
++    if printf '#include "fm1_flash_policy.h"\n' | \
++        "$CC" -I"$ROOT/chip" "$config" -x c -c -o "$OUT/invalid.o" - 2>"$OUT/error"; then
++        echo "FAIL: accepted invalid flash configuration $config" >&2
++        exit 1
++    fi
++done
++echo 'flash configuration rejection checks passed'
+diff --git a/tests/run_flash_wait_test.sh b/tests/run_flash_wait_test.sh
+new file mode 100755
+index 0000000..aa2023b
+--- /dev/null
++++ b/tests/run_flash_wait_test.sh
+@@ -0,0 +1,11 @@
++#!/bin/sh
++# SPDX-License-Identifier: MPL-2.0
++# The erase / program completion model (tests/flash_wait_test.c) around chip/fm1_flash_wait.h.
++# FLASH_TEST_SANITIZE= (empty) builds without the sanitizers (on a Mac where ASan hangs at start-up).
++set -eu
++cd "$(dirname "$0")/.."
++FLASH_TEST_DIR=$(mktemp -d)
++trap 'rm -rf "$FLASH_TEST_DIR"' EXIT HUP INT TERM
++SANITIZE=${FLASH_TEST_SANITIZE--fsanitize=address,undefined}
++"${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror $SANITIZE -o "$FLASH_TEST_DIR/flash_wait_test" tests/flash_wait_test.c
++"$FLASH_TEST_DIR/flash_wait_test"
+diff --git a/tests/run_usb_host_tests.sh b/tests/run_usb_host_tests.sh
+index e5b41fe..01a8ca3 100755
+--- a/tests/run_usb_host_tests.sh
++++ b/tests/run_usb_host_tests.sh
+@@ -5,10 +5,11 @@ set -eu
+ cd "$(dirname "$0")/.."
+ USB_TEST_DIR=$(mktemp -d)
+ trap 'rm -rf "$USB_TEST_DIR"' EXIT HUP INT TERM
+-for mode in host host-audio device loader; do
++for mode in host host-audio host-audio-pat device loader; do
+     case "$mode" in
+         host) flags="" ;;
+         host-audio) flags="-DTEST_UAC=1" ;;
++        host-audio-pat) flags="-DTEST_UAC=1 -DFELUCCA_UAC_PAT=1" ;;
+         device) flags="-DTEST_HOST=0" ;;
+         loader) flags="-DFELUCCA_LOADER=1" ;;
+     esac
+diff --git a/tests/usb_host_test.c b/tests/usb_host_test.c
+index 39309d1..7ca3fc6 100644
+--- a/tests/usb_host_test.c
++++ b/tests/usb_host_test.c
+@@ -805,8 +805,209 @@ static void test_mode_lifecycle(void)
+     puts("USB host: mode API, audio/CDC stop, link generation, retry exclusion and detach: OK");
+ }
+ 
++#if FELUCCA_UAC
++/* the USB audio input's packets against the I2S's clock (12 MHz / 272 = 44,117.6 Hz, 128-frame halves fed at the
++ * play point, a tap up to jit_us late), one packet a ms, the frames numbered: none lost or repeated, and with
++ * FELUCCA_UAC_PAT every packet 44 or 45 frames */
++static void uac_run(uint32_t jit_us, uint32_t *sizes)
++{
++    static int32_t blk[2u * HALF_FRAMES];
++    uint32_t d[UA_MAXF], next = 0, expect = 0, seen = 0, k, ms, half = 0, rnd = 12345u, late_us = 0;
++    const uint64_t half_ns = 128ull * 272ull * 1000ull / 12ull;   /* 2,901,333 ns */
++    usb.config = 1;
++    uac_stream(1);
++    uac.flowing = 1;
++    uac.underruns = uac.overruns = uac.odd = 0;
++    for (k = 0; k < 8u; k++) sizes[k] = 0;
++    for (ms = 1; ms <= 120000u; ms++) {                 /* two minutes, an IN token a ms */
++        while ((uint64_t)half * half_ns / 1000u + late_us <= (uint64_t)ms * 1000u) {   /* the halves due by now */
++            uint32_t i;
++            uac_render_start();
++            for (i = 0; i < HALF_FRAMES; i++) {
++                blk[2u * i] = (int32_t)((next + i) & 0x7FFFu) << 8;   /* the frame's number, 15 bits */
++                blk[2u * i + 1u] = 0;
++            }
++            uac_tap(blk, HALF_FRAMES);
++            next += HALF_FRAMES;
++            half++;
++            rnd = rnd * 1103515245u + 12345u;
++            late_us = jit_us ? (rnd >> 8) % (jit_us + 1u) : 0u;   /* the next tap up to jit_us late */
++        }
++        k = uac_packet(d);
++        assert(k >= 43u && k <= UA_MAXF);
++        sizes[k - 43u]++;
++        for (uint32_t i = 0; i < k; i++) {
++            const uint32_t f = d[i] & 0xFFFFu;
++            if (ms < 100u) continue;                    /* (the priming's silence, the first block's fade in) */
++            if (seen) assert(f == (expect & 0x7FFFu));
++            seen = 1;
++            expect = f + 1u;
++        }
++    }
++    assert(uac.underruns == 0 && uac.overruns == 0);
++    uac_stream(0);
++    usb.config = 0;
++}
++
++static void test_uac_packets(void)
++{
++    uint32_t s[8], j;
++    for (j = 0; j <= 800u; j += 400u) {
++        uac_run(j, s);
++#if FELUCCA_UAC_PAT
++        assert(s[0] == 0 && s[3] == 0 && uac.odd == 0);   /* (43 and 46: none) */
++#endif
++        printf("USB audio: jitter %u us: packets 43:%u 44:%u 45:%u 46:%u, off the pattern %u, fill %u..%u\n",
++               j, s[0], s[1], s[2], s[3], uac.odd, uac.fill_lo, uac.fill_hi);
++    }
++    puts("USB audio: two minutes at 44,117.6 Hz, no frame lost or repeated: OK");
++}
++#endif
++
++#if FELUCCA_UAC
++/* The stream against a host that may stop taking packets (a stall), a producer that may deliver halves in bursts
++ * (taps at render time with a FIFO) or late: the polls (2 kHz) and the IN tokens (1 ms) modelled as uac_service
++ * sees them, the host concatenating what it gets. The left channel is a 220 Hz sine at half scale: a step between
++ * two recorded frames above UAC_CLICK is a click (the sine's own steps are ~510, a 32-frame fade's ~1,050) */
++#define UAC_CLICK 2048
++typedef struct {
++    const char *name;
++    uint32_t ms, jit_us, burst;          /* run length; taps up to jit_us late; halves delivered burst at a time */
++    uint32_t stall_at[4], stall_len[4];  /* host stalls: no IN token for len ms from at ms */
++} uac_case;
++typedef struct {
++    uint32_t clicks, max_step, overruns, underruns, stalls, fill_hi, high_ms, frames_in, frames_out, odd, skips, late, wait_max;
++} uac_res;
++
++static uac_res uac_sim(const uac_case *c)
++{
++    static uint32_t pkt[UA_MAXF];
++    const uint64_t half_ns = 128ull * 272ull * 1000ull / 12ull;
++    uac_res r;
++    double s1 = 0.0, s2 = 0.0;                          /* the sine: s[n] = k s[n-1] - s[n-2] */
++    const double k2 = 1.999018376639733, amp = 16384.0 * 256.0;
++    uint32_t half = 0, rnd = 777u, late_us = 0, have = 0, n = 0, p, i, pend = 0, started = 0;
++    int32_t prev = 0;
++    memset(&r, 0, sizeof r);
++    usb.config = 1;
++    uac_stream(1);
++    uac.underruns = uac.overruns = uac.odd = uac.stalls = uac.skips = uac.ov_read = uac.late = 0;
++    s1 = 0.0;
++    s2 = -amp * 0.031330;                               /* (sin of -w: a start at phase 0) */
++    for (p = 0; p < 2u * c->ms; p++) {                  /* a poll every 0.5 ms */
++        const uint64_t t_us = (uint64_t)p * 500u;
++        uint32_t ms = (uint32_t)(t_us / 1000u), stalled = 0;
++        while ((uint64_t)half * half_ns / 1000u + late_us <= t_us) {   /* the halves due by now */
++            static int32_t q[4][2u * HALF_FRAMES];
++            for (i = 0; i < HALF_FRAMES; i++) {
++                double v = k2 * s1 - s2;
++                s2 = s1;
++                s1 = v;
++                q[pend][2u * i] = (int32_t)v;
++                q[pend][2u * i + 1u] = (int32_t)(((half * HALF_FRAMES + i) & 0x7FFFu) << 8);
++            }
++            half++;
++            r.frames_in += HALF_FRAMES;
++            if (++pend >= c->burst) {                   /* a burst: each half's render start, then its tap */
++                for (i = 0; i < pend; i++) {
++                    uac_render_start();
++                    uac_tap(q[i], HALF_FRAMES);
++                    if (uac.fill_min > UA_HI + 32u && uac.go)
++                        r.high_ms++;                    /* (counted per half: converted below) */
++                }
++                pend = 0;
++            }
++            rnd = rnd * 1103515245u + 12345u;
++            late_us = c->jit_us ? (rnd >> 8) % (c->jit_us + 1u) : 0u;
++        }
++        if (have)
++            uac_waiting();
++        else {
++            n = uac_next();
++            for (i = 0; i < n; i++)
++                pkt[i] = ep4tx[i];
++            have = 1;
++        }
++        for (i = 0; i < 4u; i++)
++            if (c->stall_len[i] && ms >= c->stall_at[i] && ms < c->stall_at[i] + c->stall_len[i])
++                stalled = 1;
++        if (!(t_us % 1000u) && have && !stalled) {     /* the IN token, 0.25 ms after this poll */
++            for (i = 0; i < n; i++) {
++                int32_t v = (int16_t)(pkt[i] & 0xFFFFu), d = v > prev ? v - prev : prev - v;
++                if (v)
++                    started = 1;
++                if (started && d > UAC_CLICK)
++                    r.clicks++;
++                if (started && (uint32_t)d > r.max_step)
++                    r.max_step = (uint32_t)d;
++                prev = v;
++            }
++            r.frames_out += n;
++            have = 0;
++        }
++    }
++    r.overruns = uac.overruns;
++    r.underruns = uac.underruns;
++    r.stalls = uac.stalls;
++    r.fill_hi = uac.fill_hi;
++    r.odd = uac.odd;
++    r.skips = uac.skips;
++    r.late = uac.late;
++    r.wait_max = uac.wait_max;
++    assert(uac.ov_read == 0);                           /* (a full ring with the host reading: never here) */
++    r.high_ms = (uint32_t)((uint64_t)r.high_ms * half_ns / 1000000u);
++    uac_stream(0);
++    usb.config = 0;
++    return r;
++}
++
++static void test_uac_disturbed(void)
++{
++    static const uac_case C[] = {
++        {"steady", 20000u, 0u, 1u, {0}, {0}},
++        {"jitter 800 us", 20000u, 800u, 1u, {0}, {0}},
++        {"bursts of 2 halves", 20000u, 0u, 2u, {0}, {0}},
++        {"bursts of 3 halves", 20000u, 0u, 3u, {0}, {0}},
++        {"stall 5 ms", 6000u, 0u, 1u, {2000u}, {5u}},
++        {"stall 10 ms", 6000u, 0u, 1u, {2000u}, {10u}},
++        {"stall 20 ms", 6000u, 0u, 1u, {2000u}, {20u}},
++        {"stall 40 ms", 6000u, 0u, 1u, {2000u}, {40u}},
++        {"stall 60 ms", 6000u, 0u, 1u, {2000u}, {60u}},
++        {"stall 2 s", 6000u, 0u, 1u, {2000u}, {2000u}},
++        {"stalls 6+6 ms 150 ms apart", 6000u, 0u, 1u, {2000u, 2156u}, {6u, 6u}},
++        {"stalls 4 ms x4 100 ms apart", 6000u, 0u, 1u, {2000u, 2100u, 2200u, 2300u}, {4u, 4u, 4u, 4u}},
++    };
++    uint32_t i;
++    for (i = 0; i < sizeof C / sizeof C[0]; i++) {
++        const uac_res r = uac_sim(&C[i]);
++        printf("USB audio %-28s clicks %u (max step %5u) O%u U%u S%u X%u fill hi %u, %u ms above the band, "
++               "frames %u in %u out, late %u, wait %u\n", C[i].name, r.clicks, r.max_step, r.overruns, r.underruns, r.stalls,
++               r.skips, r.fill_hi, r.high_ms, r.frames_in, r.frames_out, r.late, r.wait_max);
++        fflush(stdout);
++        if (C[i].burst > 1u)
++            continue;                                   /* (taps at render time with a FIFO: reported only) */
++        assert(r.clicks == 0 && r.underruns == 0 && (!FELUCCA_UAC_PAT || r.odd == 0));   /* the start fades in, a stall's end crossfades */
++        if (!C[i].stall_len[0])
++            assert(r.overruns == 0 && r.skips == 0 && r.late == 0 && r.wait_max <= 2u);
++        else {
++            const uint32_t w = 2u * C[i].stall_len[0] - 1u;   /* (the polls: 2 a ms) */
++            assert(r.overruns <= 1u && (r.skips >= 1u || (UA_DEEP && !r.overruns)));
++            assert(r.late == (C[i].stall_len[1] ? (C[i].stall_len[3] ? 4u : 2u) : 1u));
++            assert(r.wait_max >= (w > 255u ? 255u : w));
++        }
++        if (C[i].stall_len[0] < 10u)
++            assert(r.overruns == 0);                    /* short stalls, one after another: the ring takes them */
++    }
++    puts("USB audio: host stalls of 4 ms .. 2 s: no hard step, a full ring at most once a stall: OK");
++}
++#endif
++
+ int main(void)
+ {
++#if FELUCCA_UAC
++    test_uac_packets();
++    test_uac_disturbed();
++#endif
+     devices_init();
+     test_parse();
+     test_device_mode_untouched();
+diff --git a/tools/fm1_rescue.py b/tools/fm1_rescue.py
+index 7981f38..925c226 100755
+--- a/tools/fm1_rescue.py
++++ b/tools/fm1_rescue.py
+@@ -2,7 +2,7 @@
+ # SPDX-License-Identifier: MPL-2.0
+ # Copyright (C) 2026 Charles Vestal (from fm1-x0x)
+ """fm1_rescue: put stock firmware back on an FM-1 through the chip's own update mode (the
+-mask-ROM "UBOOT"), from a Mac, with no extra hardware.
++mask-ROM "UBOOT"), from a Mac (or Linux), with no extra hardware.
+ 
+ For an FM-1 whose firmware crashes at start-up, or one left in the chip's update mode (a firmware without an
+ update path, such as examples/hwtest). X0X 0.2-beta crashed at once, and after two failed
+@@ -11,21 +11,25 @@ disk, upsets it, and it reboots into the crash a few seconds later; this script
+ takes it away from macOS (hence sudo) and keeps it.
+ 
+   python3 -m venv ~/fm1-rescue && ~/fm1-rescue/bin/pip install pyusb libusb-package
+-  sudo ~/fm1-rescue/bin/python fm1_rescue.py FM-1.fwsc            # check and back up, write nothing
+-  sudo ~/fm1-rescue/bin/python fm1_rescue.py FM-1.fwsc --write    # then write stock
++  sudo ~/fm1-rescue/bin/python fm1_rescue.py V15.fwsc V16.fwsc            # check and back up, write nothing
++  sudo ~/fm1-rescue/bin/python fm1_rescue.py V15.fwsc V16.fwsc --write    # then write stock
+ 
+-FM-1.fwsc is M-VAVE's FM-1 V15 (m-vave.com/download, PC Firmware); only that exact file is
+-accepted. The protocol and the write policy are FM-1-transporter's (github.com/kurogedelic/
++The packages are M-VAVE's FM-1 firmware (m-vave.com/download, PC Firmware): only the exact files in STOCK
++are accepted. Each version brings its own bootloader (M-UPGRADE rewrites the flash head when it installs
++V16), and this script never writes the head, so it writes the version whose head the FM-1 already has:
++give it every version you have, and it picks. The protocol and the write policy are FM-1-transporter's (github.com/kurogedelic/
+ FM-1-transporter, docs/PROTOCOL.md), which were verified on hardware:
+ 
+   1. JieLi's flash loader (wl82loader.bin, from github.com/kagaimiq/jl-uboot-tool, downloaded
+      and checked against its hash) is loaded into RAM and started;
+-  2. the chip key must be 980F and the flash 856014 (1 MiB), or nothing is done;
++  2. the chip key must be 980F and the flash 856014 (Puya P25Q80) or B36014 (UC25HQ80, the newer
++     units'), both 1 MiB, or nothing is done;
+   3. the whole flash is read and saved as a backup before anything else;
+-  4. only 4 KiB sectors in [0x4000, 0x93000) that differ from V15 are written (the bootloader below
+-     0x4000 and the device data above 0x93000 are never touched; a difference below 0x4000 stops
+-     it), each erased, written and read back;
+-  5. a final full read must equal the expected image; then the FM-1 restarts into V15.
++  4. the package whose head [0, 0x4000) equals the FM-1's is chosen (none: nothing is written);
++  5. only 4 KiB sectors in [0x4000, end of its app area) that differ from it are written (V15's area
++     ends at 0x93000, V16's at 0xA9000; the bootloader below 0x4000 and the device data above the area
++     are never touched), each erased, written and read back;
++  6. a final full read must equal the expected image; then the FM-1 restarts into stock.
+ """
+ import argparse
+ import hashlib
+@@ -36,14 +40,16 @@ import time
+ import urllib.request
+ 
+ VID, PID = 0x4C4A, 0x8057
+-STOCK_SHA256 = "db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a"
++STOCK = {"db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a": "V15",    # FM-1_015
++         "d017fb65e70aca97ee29d944470c3515a74581df5c0576bf70de917c7b2b61d5": "V16"}    # FM-1_016, 2026-10-23
+ LOADER_URL = ("https://raw.githubusercontent.com/kagaimiq/jl-uboot-tool/"
+               "c32b28e7a04f873f526ba929cb1bae9f05442fe9/data/loaderblobs/usb/wl82loader.bin")
+ LOADER_SHA256 = "d41da6126760c9d66660bcc0cac8d27d221806c5e369a8036921efe68dca5376"
+ LOADER_ADDR, LOADER_ARG = 0x1C02000, 0x0001
+ 
+ FLASH_SIZE = 0x100000
+-APP_END = 0x93000          # the .fwsc flash entry is raw flash [0, APP_END)
++FLASH_IDS = (0x856014, 0xB36014)     # Puya P25Q80 (stock), UC25HQ80 (newer units, fm1-base#35): both 1 MiB
++APP_MAX = 0xE0000          # the .fwsc flash entry is raw flash [0, end): V15 0x93000, V16 0xA9000
+ WRITE_MIN = 0x4000         # flash header, SPL, isd_config: never written
+ SECTOR = 0x1000
+ IO = 512
+@@ -90,7 +96,7 @@ def enc(buf, key=0xFFFF):
+ 
+ # ---------------------------------------------------------------- package ---
+ def package_flash_image(raw):
+-    """The .fwsc's type-0 entry: raw flash [0, APP_END). Layout as tools/fm1pkg_make.py writes it:
++    """The .fwsc's type-0 entry: raw flash [0, the end of its app area). Layout as tools/fm1pkg_make.py writes it:
+     the logical image is the .fwsc without the marker byte after each of its first 20 0x2F-byte
+     blocks; it starts with a 0x40-byte header and a list of 0x50-byte entries, each ENC'd."""
+     logical = bytearray()
+@@ -218,8 +224,8 @@ class Uboot:
+             out += self.bot.xfer(cdb_for(CMD_READ_FLASH, struct.pack(">IH", addr + len(out), k)), n_in=k)
+         return bytes(out)
+ 
+-    def write_sector(self, addr, data):
+-        if addr < WRITE_MIN or addr >= APP_END or addr % SECTOR or len(data) != SECTOR:
++    def write_sector(self, addr, data, end):
++        if addr < WRITE_MIN or addr >= end or end > APP_MAX or addr % SECTOR or len(data) != SECTOR:
+             raise Fail(f"refusing to write {addr:#x}")
+         self.cmd(CMD_ERASE_SECTOR, struct.pack(">I", addr))
+         for off in range(0, SECTOR, IO):
+@@ -235,8 +241,9 @@ class Uboot:
+ 
+ 
+ # ------------------------------------------------------------------- flow ---
+-def rescue(dev, image, loader, write, backup_dir, say=print, confirm=None):
+-    """Everything in one session: the FM-1 leaves UBOOT (and crashes again) as soon as it is let go."""
++def rescue(dev, packages, loader, write, backup_dir, say=print, confirm=None):
++    """Everything in one session: the FM-1 leaves UBOOT (and crashes again) as soon as it is let go.
++    packages: [(name, flash image)], the stock versions to choose from by the FM-1's head."""
+     vendor, product = dev.inquiry()
+     say(f"  device: {vendor} {product}")
+     if vendor != "WL82":
+@@ -244,8 +251,9 @@ def rescue(dev, image, loader, write, backup_dir, say=print, confirm=None):
+     dev.start_loader(loader)
+     key, typ, fid = dev.chip()
+     say(f"  chip key {key:04X}, flash type {typ}, id {fid:06X}")
+-    if (key, typ, fid) != (0x980F, 3, 0x856014):
+-        raise Fail("this is not the FM-1's chip and flash (expected key 980F, type 3, id 856014); nothing written")
++    if (key, typ) != (0x980F, 3) or fid not in FLASH_IDS:
++        raise Fail("this is not the FM-1's chip and flash (expected key 980F, type 3, id 856014 or B36014); "
++                   "nothing written")
+     say("  reading the whole flash ...")
+     t0 = time.time()
+     now = dev.read(0, FLASH_SIZE)
+@@ -253,23 +261,26 @@ def rescue(dev, image, loader, write, backup_dir, say=print, confirm=None):
+     with open(path, "wb") as f:
+         f.write(now)
+     say(f"  backup saved: {path} ({time.time() - t0:.1f} s)")
+-    diff = [a for a in range(0, APP_END, SECTOR) if image[a:a + SECTOR] != now[a:a + SECTOR]]
+-    low = [a for a in diff if a < WRITE_MIN]
+-    if low:
+-        raise Fail("the protected head of the flash differs from V15 (sectors "
+-                   + " ".join(f"{a:#06x}" for a in low) + "): not writing; send this output and the backup")
+-    say(f"  {len(diff)} of {APP_END // SECTOR} firmware sectors differ from V15")
++    match = [(n, im) for n, im in packages if im[:WRITE_MIN] == now[:WRITE_MIN]]
++    if not match:
++        raise Fail("the protected head of the flash is not " + " or ".join(n for n, _ in packages)
++                   + "'s: not writing; send this output and the backup")
++    name, image = match[0]
++    end = len(image)
++    say(f"  the FM-1's bootloader is {name}'s")
++    diff = [a for a in range(WRITE_MIN, end, SECTOR) if image[a:a + SECTOR] != now[a:a + SECTOR]]
++    say(f"  {len(diff)} of {end // SECTOR} firmware sectors differ from {name}")
+     if not write and confirm is not None:
+         write = keep_alive(dev, confirm)
+     if not write:
+-        say("  check passed. Nothing written: run again with --write to put V15 back.")
++        say(f"  check passed. Nothing written: run again with --write to put {name} back.")
+         return False
+     # high to low: X0X's start-up code (low in the app area: its watchdog and its crash counter,
+     # which bring it back to update mode) is the last thing replaced if the write is cut short
+     for i, a in enumerate(reversed(diff)):
+         for attempt in range(3):
+             try:
+-                dev.write_sector(a, image[a:a + SECTOR])
++                dev.write_sector(a, image[a:a + SECTOR], end)
+                 break
+             except Fail as e:
+                 if attempt == 2:
+@@ -277,13 +288,13 @@ def rescue(dev, image, loader, write, backup_dir, say=print, confirm=None):
+         say(f"\r  writing {i + 1}/{len(diff)}", end="")
+     say("")
+     say("  final read ...")
+-    expect = image + now[APP_END:]
++    expect = image + now[end:]
+     final = dev.read(0, FLASH_SIZE)
+     if final != expect:
+         bad = [a for a in range(0, FLASH_SIZE, SECTOR) if final[a:a + SECTOR] != expect[a:a + SECTOR]]
+         raise Fail("final read differs in sectors " + " ".join(f"{a:#07x}" for a in bad)
+                    + "; run the script again with --write")
+-    say("  flash now holds V15. Restarting the FM-1 ...")
++    say(f"  flash now holds {name}. Restarting the FM-1 ...")
+     dev.run_app()
+     return True
+ 
+@@ -382,33 +393,38 @@ def ask():
+ 
+ def main():
+     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+-    ap.add_argument("package", help="M-VAVE's FM-1 V15 .fwsc")
+-    ap.add_argument("--write", action="store_true", help="write V15 (without it: check and back up only)")
++    ap.add_argument("package", nargs="+", help="M-VAVE's FM-1 .fwsc files (V15, V16: every one you have)")
++    ap.add_argument("--write", action="store_true", help="write stock (without it: check and back up only)")
+     ap.add_argument("--ask", action="store_true", help="after the check and the backup, ask before writing")
+     ap.add_argument("--loader", help="a local wl82loader.bin instead of downloading it")
+     ap.add_argument("--wait", type=float, default=120, help="seconds to wait for the FM-1 (default 120)")
+     ap.add_argument("--tries", type=int, default=5, help="attempts if it drops out mid-way (default 5)")
+     args = ap.parse_args()
+     try:
+-        raw = open(args.package, "rb").read()
+-        if hashlib.sha256(raw).hexdigest() != STOCK_SHA256:
+-            raise Fail(f"{args.package} is not M-VAVE's FM-1 V15 package (sha256 mismatch)")
+-        image = package_flash_image(raw)
+-        if len(image) != APP_END:
+-            raise Fail("unexpected flash entry size")
++        packages = []
++        for path in args.package:
++            raw = open(path, "rb").read()
++            name = STOCK.get(hashlib.sha256(raw).hexdigest())
++            if name is None:
++                raise Fail(f"{path} is not one of M-VAVE's FM-1 packages ({', '.join(STOCK.values())}; sha256 mismatch)")
++            image = package_flash_image(raw)
++            if len(image) % SECTOR or not WRITE_MIN < len(image) <= APP_MAX:
++                raise Fail(f"{path}: unexpected flash entry size")
++            if all(name != n for n, _ in packages):
++                packages.append((name, image))
+         loader = get_loader(args.loader)
+         if os.geteuid() != 0:
+-            raise Fail("run it with sudo: macOS has to give the device up")
++            raise Fail("run it with sudo: the system has to give the device up")
+         try:
+             import usb.core
+             import usb.util
+         except ImportError:
+             raise Fail("pyusb is missing: ~/fm1-rescue/bin/pip install pyusb libusb-package")
+-        backup_dir = os.path.dirname(os.path.abspath(args.package))
++        backup_dir = os.path.dirname(os.path.abspath(args.package[0]))
+         for attempt in range(1, args.tries + 1):
+             bot = open_device(usb, args.wait)
+             try:
+-                rescue(Uboot(bot), image, loader, args.write, backup_dir,
++                rescue(Uboot(bot), packages, loader, args.write, backup_dir,
+                        say=lambda *a, **k: print(*a, **k, flush=True),
+                        confirm=ask if args.ask else None)
+                 return 0
+diff --git a/tools/fm1_rescue.sh b/tools/fm1_rescue.sh
+index 219db28..2cf53b1 100755
+--- a/tools/fm1_rescue.sh
++++ b/tools/fm1_rescue.sh
+@@ -1,15 +1,21 @@
+ #!/bin/bash
+ # SPDX-License-Identifier: MPL-2.0
+ # Copyright (C) 2026 Charles Vestal (from fm1-x0x)
+-# FM-1 rescue: one command that puts M-VAVE's stock firmware back on an FM-1 stuck in a crash loop.
++# FM-1 rescue: one command that puts M-VAVE's stock firmware back on an FM-1 stuck in a crash loop (macOS, Linux).
+ #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/hugelton/felucca-bsp/main/tools/fm1_rescue.sh)"
+ set -e
+ DIR="$HOME/fm1-rescue"
+ RAW="https://raw.githubusercontent.com/hugelton/felucca-bsp/main/tools"
+-STOCK=db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a
++# M-VAVE's FM-1 firmware: V16 from M-VAVE, V15 (no longer there) from the Internet Archive. The script writes the
++# one whose bootloader the FM-1 already has, so it is given both
++V15=db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a
++V16=d017fb65e70aca97ee29d944470c3515a74581df5c0576bf70de917c7b2b61d5
++MVAVE="https://yms-file-store.oss-cn-hongkong.aliyuncs.com/software/firmware/FM-1.fwsc"
++URL15="https://web.archive.org/web/20261009203224id_/$MVAVE"
++sha() { if command -v shasum >/dev/null; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1; }
+ echo
+ echo "=== FM-1 rescue ==="
+-if ! xcode-select -p >/dev/null 2>&1; then
++if [ "$(uname)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
+     echo "This needs Apple's command line tools (free). A window will open: click Install."
+     echo "When it has finished, run this same command again."
+     xcode-select --install >/dev/null 2>&1 || true
+@@ -20,30 +26,44 @@ cd "$DIR"
+ if [ ! -x env/bin/python ] || ! env/bin/python -c "import usb, libusb_package" 2>/dev/null; then
+     echo "Setting up (once) ..."
+     rm -rf env
+-    /usr/bin/python3 -m venv env
++    if [ "$(uname)" = Darwin ]; then PY=/usr/bin/python3; else PY=python3; fi
++    if ! "$PY" -m venv env; then
++        echo "Python's venv is missing: install it (on Ubuntu: sudo apt install python3-venv) and run this again."
++        exit 1
++    fi
+     env/bin/pip install --quiet --disable-pip-version-check pyusb libusb-package
+ fi
+ curl -fsSL -o fm1_rescue.py "$RAW/fm1_rescue.py"
+-PKG=""
+-for f in "$DIR"/*.fwsc "$HOME"/Downloads/*.fwsc "$HOME"/Desktop/*.fwsc; do
+-    [ -f "$f" ] || continue
+-    if [ "$(shasum -a 256 "$f" | cut -d' ' -f1)" = "$STOCK" ]; then PKG="$f"; break; fi
+-done
+-if [ -z "$PKG" ]; then
+-    echo "Downloading the stock firmware (M-VAVE's FM-1 V15) ..."
+-    curl -fsSL -o "$DIR/FM-1.download" "https://yms-file-store.oss-cn-hongkong.aliyuncs.com/software/firmware/FM-1.fwsc"
+-    if [ "$(shasum -a 256 "$DIR/FM-1.download" | cut -d' ' -f1)" != "$STOCK" ]; then
+-        echo "The downloaded file is not the expected V15 firmware. Nothing was done; send this output."
+-        exit 1
++# each version: a copy already here, in Downloads or on the Desktop (found by its sha256), else downloaded
++get() {
++    local name=$1 want=$2 url=$3 f
++    for f in "$DIR/FM-1-$name.fwsc" "$DIR"/*.fwsc "$HOME"/Downloads/*.fwsc "$HOME"/Desktop/*.fwsc; do
++        [ -f "$f" ] || continue
++        if [ "$(sha "$f")" = "$want" ]; then
++            [ "$f" = "$DIR/FM-1-$name.fwsc" ] || cp "$f" "$DIR/FM-1-$name.fwsc"
++            return 0
++        fi
++    done
++    echo "Downloading the stock firmware (M-VAVE's FM-1 $name) ..."
++    curl -fsSL -o "$DIR/FM-1.download" "$url" || true
++    if [ "$(sha "$DIR/FM-1.download" 2>/dev/null)" != "$want" ]; then
++        rm -f "$DIR/FM-1.download"
++        echo "  (could not get $name: not the expected file)"
++        return 1
+     fi
+-    mv "$DIR/FM-1.download" "$DIR/FM-1.fwsc"
+-    PKG="$DIR/FM-1.fwsc"
++    mv "$DIR/FM-1.download" "$DIR/FM-1-$name.fwsc"
++}
++PKGS=()
++get V16 "$V16" "$MVAVE" && PKGS+=("$DIR/FM-1-V16.fwsc")
++get V15 "$V15" "$URL15" && PKGS+=("$DIR/FM-1-V15.fwsc")
++if [ ${#PKGS[@]} -eq 0 ]; then
++    echo "Could not get M-VAVE's firmware. Nothing was done; send this output."
++    exit 1
+ fi
+-cp "$PKG" "$DIR/FM-1.fwsc" 2>/dev/null || true
+-echo "Stock firmware: $PKG"
++echo "Stock firmware: ${PKGS[*]}"
+ echo
+-echo "If it asks for a password, type your Mac password (nothing shows while you type) and press Return."
++echo "If it asks for a password, type your computer's password (nothing shows while you type) and press Return."
+ echo "When it says it is waiting: plug the FM-1 in and switch it on."
+ echo "It will crash and go blank; that is when it is caught. (Ctrl-C stops it.)"
+ echo
+-exec sudo "$DIR/env/bin/python" "$DIR/fm1_rescue.py" "$DIR/FM-1.fwsc" --ask --wait 300
++exec sudo "$DIR/env/bin/python" "$DIR/fm1_rescue.py" "${PKGS[@]}" --ask --wait 300

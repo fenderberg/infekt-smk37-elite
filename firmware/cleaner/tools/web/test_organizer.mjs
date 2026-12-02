@@ -10,13 +10,14 @@
 // and within the columns, swap, undo, the unsaved marker, the exports (a local bank, a selection, a device bank, all
 // banks as one backup that opens again as one local bank per device bank), a firmware of version 3 (read patch by
 // patch, no clearing on the device). Screenshots of the desktop and the phone layout into SHOTS (if given).
-//   node test_organizer.mjs PAGE.html [SHOTS_DIR]
+//   node test_organizer.mjs PAGE.html [SHOTS_DIR | --elite]
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { mkdirSync } from "node:fs";
 const { chromium } = createRequire(process.cwd() + "/")("playwright");
 
-const [html, shots] = process.argv.slice(2);
+const [html, option] = process.argv.slice(2);
+const elite = option === "--elite", shots = elite ? "" : option;
 let bad = 0;
 const check = (what, ok) => { console.log((ok ? "ok   " : "FAIL ") + what); if (!ok) bad++; };
 if (shots) mkdirSync(shots, { recursive: true });
@@ -29,15 +30,20 @@ const FAKE = () => {
     return p;
   };
   class FakeFM1 {
-    constructor(ver) {
+    constructor(ver, elite, count) {
       this.ver = ver; this.sent = []; this.dumps = 0; this.names = 0; this.uploads = []; this.cur = null;
+      this.elite = elite;
       this.input = { name: "InfeKt-FM1", state: "connected", connection: "closed", onmidimessage: null, open: async () => {}, close: async () => {} };
       this.output = { name: "InfeKt-FM1", state: "connected", connection: "closed", open: async () => {}, close: async () => {}, send: (m) => this.rx(Array.from(m)) };
       this.access = { inputs: new Map([["i", this.input]]), outputs: new Map([["o", this.output]]), onstatechange: null, sysexEnabled: true };
-      this.banks = Array.from({ length: 6 }, () => new Map());
+      this.banks = Array.from({ length: elite ? count : 6 }, () => new Map());
       for (const k of [0, 1, 2, 9, 20]) this.banks[0].set(k, { data: patch(k), x: null });
       this.banks[0].set(5, { data: patch(5, "SHIMMERY"), x: Uint8Array.from([64, 2, 90, 70, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]) });
       for (const k of [0, 127]) this.banks[1].set(k, { data: patch(100 + k), x: null });
+      if (elite && count === 4) {
+        this.banks[2].set(0, { data: patch(200, "USER C"), x: null });
+        this.banks[3].set(0, { data: patch(300, "USER D"), x: null });
+      }
       this.edit = { data: patch(77, "EDITBUF"), x: null };
       this.armed = -1;
     }
@@ -46,19 +52,27 @@ const FAKE = () => {
       const FW = window.FWX, BK = window.BK;
       this.sent.push(m);
       if (m.join() === FW.HS_QUERY.join()) {
-        const t = [..."FM-1_13011829"].map((c) => c.charCodeAt(0));
+        const id = this.elite ? (this.banks.length === 4 ? "SMK-37 Elite_49000007" : "SMK-37 Elite_49000006") : "FM-1_13011829";
+        const t = [...id].map((c) => c.charCodeAt(0));
         this.tx([0xF0, ...FW.pack7([0, 0x59, 0x11, 0, 0, 0, ...t, ...new Array(28 - t.length).fill(0)]), 0xF7]);
       } else if (m[0] === 0xF0 && m[1] === 0x7D && m[2] === 0x42 && m[3] === 0x55) {
         const c = m[4], bu = (...a) => this.tx([0xF0, 0x7D, 0x42, 0x55, ...a, 0xF7]);
-        if (c === 1) bu(0x41, this.ver);
-        else if (c === 2) { this.armed = m[5]; this.cur = { bank: m[5], n: m[6] << 7 | m[7], ops: [] }; bu(0x42, m[5], 0); }
+        if (c === 1) {
+          if (this.elite && this.banks.length === 4) bu(0x41, this.ver, 4);
+          else bu(0x41, this.ver);
+        }
+        else if (c === 2) {
+          if (this.elite && (m[5] === 1 || m[5] >= this.banks.length)) { bu(0x42, 0x7F, 2); return; }
+          this.armed = m[5]; this.cur = { bank: m[5], n: m[6] << 7 | m[7], ops: [] }; bu(0x42, m[5], 0);
+        }
         else if (c === 3 || c === 4) { bu(0x43, this.armed < 0 ? 0x7F : this.armed, 0, this.cur ? this.cur.ops.length : 0, 0); if (this.cur) this.uploads.push(this.cur); this.cur = null; this.armed = -1; }
         else if (c === 5) {
           const b = m[5], s = m[6], p = b === 0x7F ? this.edit : this.banks[b] ? this.banks[b].get(s) : undefined;
           this.dumps++;
           if (p) {
-            this.tx(BK.buildSingle(p.data, b === 0x7F ? 0x40 : s, b === 0x7F ? 0 : BK.bankByte(b)));
-            if (p.x) this.tx(BK.buildExt(p.x, b === 0x7F ? 0x40 : s, b === 0x7F ? 0 : BK.bankByte(b)));
+            const wireBank = b === 0x7F ? 0 : this.elite ? b + 1 : BK.bankByte(b);
+            this.tx(BK.buildSingle(p.data, b === 0x7F ? 0x40 : s, wireBank));
+            if (p.x) this.tx(BK.buildExt(p.x, b === 0x7F ? 0x40 : s, wireBank));
           }
           bu(0x53, b, s, p ? 0 : this.banks[b] ? 1 : 2, p && p.x ? 1 : 0);
         } else if (c === 6 && this.ver >= 4) {
@@ -91,7 +105,7 @@ const FAKE = () => {
       }
     }
   }
-  window.__mkFake = (ver) => { window.__fake = new FakeFM1(ver); return true; };
+  window.__mkFake = (ver, elite, count) => { window.__fake = new FakeFM1(ver, elite, count); return true; };
   navigator.requestMIDIAccess = async () => window.__fake.access;
   window.confirm = () => true;
 };
@@ -114,16 +128,16 @@ const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length
 const bankFile = cat(...Array.from({ length: 20 }, (_, k) => single(k, k * 2)));   // (slots 1, 3, 5 ..)
 const sgl = (k, nm) => ({ name: nm + ".syx", mimeType: "application/octet-stream", buffer: Buffer.from(single(k, 0, nm.toUpperCase().slice(0, 10))) });
 
-async function run(ver) {
-  const browser = await chromium.launch();
+async function run(ver, count = 2) {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   const ctx = await browser.newContext({ viewport: { width: 1360, height: 1000 }, deviceScaleFactor: 2 });
   const page = await ctx.newPage();
   const errs = [];
   page.on("pageerror", (e) => errs.push(e.message));
   page.on("console", (m) => { if (m.type() === "error") errs.push(m.text()); });
   await page.addInitScript(FAKE);
-  await page.addInitScript(`window.__mkFake(${ver})`);
-  await page.goto(pathToFileURL(html).href + "#patches");
+  await page.addInitScript(`window.__mkFake(${ver}, ${elite}, ${count})`);
+  await page.goto(pathToFileURL(html).href + (elite ? "?device=elite" : "") + "#patches");
   await page.evaluate(() => { window.FWX = FW; window.BK = BK; });   // (the page's cores: global, not on window)
   return { browser, page, errs };
 }
@@ -132,6 +146,75 @@ const until = async (page, f, a, ms = 8000) => { try { await page.waitForFunctio
 const rows = (page, sd) => page.$$eval(`#org-${sd === "L" ? "llist" : "dlist"} .orow`, (r) => r.map((x) => ({
   i: +x.dataset.i, name: x.querySelector(".oname").textContent, cls: x.className, tags: x.querySelector(".otags").textContent })));
 const row = (sd, i) => `#org-${sd === "L" ? "llist" : "dlist"} .orow[data-i="${i}"]`;
+
+if (elite) {
+  const { browser, page, errs } = await run(4);
+  check("Patch Manager opens directly and shows just the two Elite banks",
+        await page.isVisible("#org-box") && await page.isVisible("#tab-editor") &&
+        !(await page.isVisible("#tab-install")) && await page.locator("#org-dtabs button:visible").allTextContents().then((a) => a.join("") === "AB"));
+  await page.click("#org-dread");
+  check("Both Elite banks read through the bank handshake",
+        await until(page, () => !window.infekt.org.busy && window.infekt.org.DB.banks.slice(0, 2).every((b) => b.read)) &&
+        await ev(page, () => window.__fake.names === 2 && window.__fake.dumps === 0));
+  await page.click("#org-dtabs button[data-b='1']");
+  await page.click(row("D", 0));
+  check("Factory Bank B offers export and keeps editing controls disabled",
+        /read-only/.test(await page.textContent("#org-dstate")) && await page.isEnabled("#org-dexp") &&
+        await page.isDisabled("#org-ren") && await page.isDisabled("#org-clear") && await page.isDisabled("#org-mvL"));
+  await page.click("#org-dexp");
+  check("Factory Bank B exports its actual single dump",
+        await until(page, () => window.infekt.bk.saved.some(({ name }) => name.startsWith("InfeKt_B_001"))));
+  await page.setInputFiles("#org-lfile", [sgl(4, "test bass")]);
+  await page.click(row("L", 0));
+  check("Copy to Bank B is disabled", await page.isDisabled("#org-toR"));
+  await ev(page, async () => {
+    await window.infekt.org.transfer("L");
+    await window.infekt.org.rename("D", 0, "NO WRITE");
+    window.infekt.org.DB.banks[1].pending.set(0, null);
+    await window.infekt.org.write({ quiet: true });
+    window.infekt.org.DB.banks[1].pending.clear();
+  });
+  check("No bank write is sent to Bank B",
+        await ev(page, () => window.__fake.sent.every((m) => !(m[1] === 0x7d && m[2] === 0x42 && m[4] === 2))));
+  await page.click("#org-dtabs button[data-b='0']");
+  await page.click(row("D", 3));
+  await page.click("#org-toR");
+  check("User Bank A changes are queued on the page",
+        await until(page, () => window.infekt.org.DB.banks[0].pending.has(3) && !window.__fake.uploads.length, null, 2000));
+  await ev(page, () => window.infekt.org.write({ quiet: true }));
+  check("Writing Bank A sends the selected patch and reads the names back",
+        await ev(page, () => window.__fake.uploads.length === 1 && window.__fake.uploads[0].bank === 0 &&
+          window.__fake.uploads[0].ops[0].join() === "single,3" && !window.infekt.org.DB.banks[0].pending.size));
+  await page.click("#tab-editor");
+  check("Editor and Patch Manager are separate tabs", await page.isVisible("#panel-editor") && !(await page.isVisible("#org-box")));
+  check("No browser errors", !errs.length);
+  await browser.close();
+
+  const four = await run(4, 4);
+  const p = four.page;
+  await p.click("#org-dbakall");
+  check("Backup from a fresh connection includes all four banks",
+        await until(p, () => window.infekt.bk.saved.some(({ name, bytes }) => name === "InfeKt_Backup_ABCD.syx" &&
+          new Set(window.BK.parseFile(bytes, name).singles.map((s) => s.bank)).size === 4)) &&
+        (await p.locator("#org-dtabs button:visible").allTextContents()).join("") === "ABCD");
+  await p.setInputFiles("#org-lfile", [sgl(4, "test bass")]);
+  await p.click(row("L", 0));
+  for (const bank of [2, 3]) {
+    await p.click(`#org-dtabs button[data-b='${bank}']`);
+    await p.click(row("D", 127));
+    await p.click("#org-toR");
+  }
+  const staged = await until(p, () => window.infekt.org.DB.banks.slice(2).every((b) => b.pending.has(127)), null, 2000);
+  if (!staged) console.log(await ev(p, () => window.infekt.org.DB.banks.map((b) => [...b.pending.keys()])), await p.textContent("#org-status"));
+  check("Bank C and D stage independently", staged);
+  const result = await ev(p, () => window.infekt.org.write({ quiet: true }));
+  check("The manager writes to C and D over the bank protocol",
+        result.ok && await ev(p, () => window.__fake.uploads.map((u) => u.bank).join() === "2,3" &&
+          window.__fake.banks.slice(2).every((b) => b.has(127))));
+  check("No browser errors with all four Elite banks", !four.errs.length);
+  await four.browser.close();
+  process.exit(bad ? 1 : 0);
+}
 
 // ======================= version 4 =======================
 {

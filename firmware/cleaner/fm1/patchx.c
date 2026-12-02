@@ -32,6 +32,11 @@
 #define PX_BANK_B 0x11u
 _Static_assert(UB_BANKS < PX_BANK_A, "the dump's bank numbers");
 #define PX_EDIT 0x7Fu
+#if FM1_BOARD_SMK37
+/* B is visible in the manager and available for export. Its unmodified
+ * factory patches live in the application image, outside the bank journal. */
+static int px_elite_b(uint32_t bank) { return bank == 1u || bank == PX_BANK_B; }
+#endif
 #ifdef HYB_SHIMMER
 #define PX_XN SHX_XN                     /* the extension frame's bytes: the values, the targets, W GLIDE (1.18C47) */
 static UI_LATE void shx_rec_x(const uint8_t *x, uint8_t *r)   /* an extension x (patch_ext's form) as a record */
@@ -66,8 +71,14 @@ static UI_LATE void px_dump(uint32_t bank, uint32_t slot)   /* 05: the patch's s
     lcd_sync();                          /* (the canvas is the frame) */
     if (bank == PX_EDIT) { bb = 0; pp = 0x40u; }
     else if (slot >= UB_SLOTS) st = 2;
-    else if (bank < UB_BANKS) {
-        const uint32_t u = bank * UB_SLOTS + slot;
+#if FM1_BOARD_SMK37
+    else if (px_elite_b(bank)) {
+        d = patch_bytes(PB_0 + slot);
+        bb = 2;
+    }
+#endif
+    else if (ub_wire_bank(bank) < UB_BANKS) {
+        const uint32_t u = ub_wire_bank(bank) * UB_SLOTS + slot;
         if (!ub_filled(u)) st = 1;
         else {
 #ifdef HYB_SHIMMER
@@ -129,17 +140,29 @@ static UI_LATE void px_names(uint32_t bank)   /* 07: the bank's names */
 {
     uint8_t *f = PX_FR;
     uint32_t c, k, i, m;
+    const uint32_t user_bank = ub_wire_bank(bank);
+    int available = user_bank < UB_BANKS;
+#if FM1_BOARD_SMK37
+    available |= px_elite_b(bank);
+#endif
     lcd_sync();                          /* (the canvas is the frame) */
     for (c = 0; c < 4u; c++) {
         f[0] = 0xF0; f[1] = 0x7D; f[2] = 0x42; f[3] = 0x55; f[4] = 0x54;
-        f[5] = (uint8_t)(bank & 0x7Fu); f[6] = (uint8_t)c; f[7] = (uint8_t)(bank < UB_BANKS ? 0u : 2u);
+        f[5] = (uint8_t)(bank & 0x7Fu); f[6] = (uint8_t)c; f[7] = (uint8_t)(available ? 0u : 2u);
         m = 8;
-        if (bank < UB_BANKS)
+        if (available)
             for (k = 0; k < PX_NPART; k++) {
-                const uint32_t u = bank * UB_SLOTS + c * PX_NPART + k;
+                const uint32_t u = user_bank * UB_SLOTS + c * PX_NPART + k;
                 uint8_t *q = f + m + 1u;
                 f[m] = 0;
                 for (i = 0; i < 10u; i++) q[i] = 0;
+#if FM1_BOARD_SMK37
+                if (px_elite_b(bank)) {
+                    const uint8_t *name = patch_bytes(PB_0 + c * PX_NPART + k) + 240u;
+                    for (i = 0; i < 10u; i++) q[i] = name[i] & 127u;
+                    f[m] = 1;
+                } else
+#endif
                 if (ub_filled(u) && bk_read(ub_obj(u), ub_off(u) + 240u, q, 10u) == 0) {
                     f[m] = 1;
                     for (i = 0; i < 10u; i++) q[i] &= 0x7Fu;
@@ -148,7 +171,7 @@ static UI_LATE void px_names(uint32_t bank)   /* 07: the bank's names */
             }
         f[m++] = 0xF7;
         plat_sysex_send(f, m);
-        if (bank >= UB_BANKS) break;
+        if (!available) break;
     }
 }
 static UI_LATE void px_clear(uint32_t pp)   /* 06: slot pp of the armed bank emptied (staged) */
@@ -158,7 +181,7 @@ static UI_LATE void px_clear(uint32_t pp)   /* 06: slot pp of the armed bank emp
     if (!bu.on) st = 4;
     else if (pp >= UB_SLOTS) st = 2;
     else {
-        const uint32_t u = bu.bank * UB_SLOTS + pp;
+        const uint32_t u = ub_wire_bank(bu.bank) * UB_SLOTS + pp;
         for (k = 0; k < 256u; k++) ub_cache[k] = 0;
         if (ub_stage(u) != 0) { st = 3; bu.err = 1; }
         else {
@@ -196,7 +219,7 @@ static UI_LATE void px_ext(const uint8_t *p, uint32_t n, uint32_t xp)   /* an ex
             if (k == SHX_GX && x[k] > 15u) x[k] = 15u;
         }
         if (where) {
-            const uint32_t u = bu.bank * UB_SLOTS + pp;
+            const uint32_t u = ub_wire_bank(bu.bank) * UB_SLOTS + pp;
             uint8_t r[SHX_REC];
             if (!(bu_x[pp >> 3] >> (pp & 7u) & 1u)) st = 4;
             else {

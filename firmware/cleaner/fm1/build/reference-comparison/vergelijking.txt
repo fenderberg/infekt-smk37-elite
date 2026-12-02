@@ -1,0 +1,30 @@
+FM-1 referentiebouw 1.19.8
+Broncommit 40a46a7d7ebbff677be64a88d08b361e10e3abbc.
+Platformarchief uit downloads, uitgepakt als firmware/fm1-base.
+WSL2 Ubuntu x86-64. JieLi Linux-toolchain 20260730.1, pi32v2 clang 4.0.1.
+AC79 SDK d179b4484759423312073f5fbb232501aa491047 uit de JieLi-repository op Gitee.
+AC79_SDK=/root/.cache/infekt-fm1-1.19.8/sdk-gitee
+JIELI_TOOLCHAIN=/root/.jieli/toolchain
+Python met Pillow 12.1.1.
+
+Twee schone bouwruns in afzonderlijke Linux-tmpfs-mappen met dezelfde resultaatbytes.
+Voor elke run is git archive van de tag uitgepakt, gevolgd door het oorspronkelijke
+platformarchief. Op deze Linux-tmpfs zijn de vier ongewijzigde C-bestanden van
+ble/shim in de volgende volgorde teruggeplaatst: os, misc, rf_const, systimer.
+Daardoor retourneerde Path.glob("*.c") de volgorde systimer, rf_const, misc, os.
+De platformbuilder gebruikt die volgorde direct bij het linken.
+Bouwopdracht vanuit firmware/cleaner/fm1: sh build_multi_ble.sh --release 1.19.8
+
+De officiële en lokale applicatie zijn elk 579768 bytes. Uitsluitend de offsets
+0xFDCE..0xFDD1 en 0xFDDE..0xFDE1 verschillen. Dit zijn de twee exemplaren van
+FM1B_BUILD in fm1_cstart. De lokale versie is 0xB928C647 en de release bevat
+0x5CF1A03E. tools/build.py berekent build_id() uit versietekst, relatieve
+bestandsnamen en inhoud van app, device, include en bsp/chip. Welke invoer bij
+de auteur verschilde is onbekend. ota.bin is bytegelijk aan de release.
+De pakketcontrolesommen veranderen mee met de applicatie.
+
+SHA-256
+e0576ad50865c40c250ba0d4c1289a51d8098c22536af6b4279eb8728238f1df  downloads/infekt-fm1-1.19.8-multi-ble.fwsc
+5dfa5269c02704a1ac0bd250781a4f7860e010109c6f5c37b28f67507479ebc0  firmware/cleaner/fm1/build/reference-comparison/cleaner-mble-1.19.8.fwsc
+e8f90812f295cff6c7dcb6c0d2b4f9862c060c282fd2372b02d1cadca7277920  firmware/cleaner/fm1/build/reference-comparison/ota.bin
+f906b57f710bb2a7016ca30254dfc9528d53c219c08b84511813412da4d2b1ab  downloads/infekt-fm1-1.19.8-fm1-base-src.tar.gz

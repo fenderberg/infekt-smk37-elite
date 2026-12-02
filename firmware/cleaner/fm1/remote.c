@@ -143,7 +143,7 @@ static UI_LATE void re_sets(const uint8_t *a, uint32_t n)   /* 07, 08, 09: the l
     uint32_t m = re_hdr(f, c == 0x07u ? 0x47u : c == 0x08u ? 0x4Cu : 0x4Du), st = 0, i;
     f[m++] = (uint8_t)(k & 0x7Fu);
     if (c == 0x07u && k == 0x7Fu) {      /* (the format) */
-        f[m++] = 0; f[m++] = LS_SLOTS; f[m++] = LS_V2; f[m++] = (uint8_t)(LS_REC >> 7); f[m++] = (uint8_t)(LS_REC & 0x7Fu);
+        f[m++] = 0; f[m++] = LS_SLOTS; f[m++] = LS_CURRENT; f[m++] = (uint8_t)(LS_REC >> 7); f[m++] = (uint8_t)(LS_REC & 0x7Fu);
         re_out(m);
         return;
     }
@@ -170,8 +170,7 @@ static UI_LATE void re_sets(const uint8_t *a, uint32_t n)   /* 07, 08, 09: the l
         if (n != 2u + pn) st = 1;
         else {
             for (i = 0; i < LS_REC; i++) b[i] = (uint8_t)((a[2u + i] & 0x7Fu) | (a[2u + LS_REC + i / 7u] >> (i % 7u) & 1u) << 7);
-            if (!ls_v1(&ls_buf) || ln_rows_bad(&ls_buf.ln[0][0])) st = 1;   /* (a set exported by 1.18C29: as
-                                          * this one's, LS_V2) */
+            if (!ls_v1(&ls_buf) || ln_rows_bad(&ls_buf.ln[0][0])) st = 1;
             else if (ls_put(k)) st = 4;
         }
     } else {

@@ -45,9 +45,22 @@
 #define BK_HI 0xDC000u
 #endif
 #define BK_SEC 4096u
-#define BK_NPH ((BK_HI - BK_LO) / BK_SEC)
+#define BK_FIRST_NPH ((BK_HI - BK_LO) / BK_SEC)
+#ifdef BK_EXT_LO
+#define BK_NPH (BK_FIRST_NPH + (BK_EXT_HI - BK_EXT_LO) / BK_SEC)
+#define BK_NREG 2u
+_Static_assert(BK_FIRST_NLOG < BK_FIRST_NPH && BK_NLOG - BK_FIRST_NLOG < BK_NPH - BK_FIRST_NPH,
+               "each journal region needs its own spare");
+#else
+#define BK_FIRST_NLOG BK_NLOG
+#define BK_NPH BK_FIRST_NPH
+#define BK_NREG 1u
+#endif
 #define BK_POFF 256u
 #define BK_PAY 3840u
+#ifndef BK_DEFAULT_BYTE
+#define BK_DEFAULT_BYTE(l, off) 0u
+#endif
 #define BK_NPG (BK_PAY / 256u)
 #define BK_MAGIC 0x30583058u             /* (storage.c ST_MAGIC) */
 #define BK_TYPE_X 0x100u                 /* the type of logical sector L >= BK_NOLD: BK_TYPE_X + L (no object's number) */
@@ -69,8 +82,8 @@ _Static_assert(sizeof(bk_hdr_t) == 32u, "storage.c's st_hdr_t");
 
 static uint8_t bk_ph[BK_NLOG] PLAT_POOL;    /* logical sector L: its physical sector + 1, 0 none written */
 static uint16_t bk_len[BK_NLOG] PLAT_POOL;  /* its payload's bytes (past them: zeros) */
-static uint32_t bk_gen PLAT_POOL;           /* the highest gen written */
-static uint8_t bk_cur PLAT_POOL;            /* the physical sector a write looks from for a free one */
+static uint32_t bk_gen[BK_NREG] PLAT_POOL;  /* highest gen in each region */
+static uint8_t bk_cur[BK_NREG] PLAT_POOL;   /* physical sector to start the free-sector search */
 static int16_t bk_ol PLAT_POOL;             /* the logical sector open (staged into), -1 none */
 static uint8_t bk_ow PLAT_POOL, bk_opg PLAT_POOL;   /* its new physical sector, the page held in bk_pg */
 static uint32_t bk_oseq PLAT_POOL, bk_ocrc PLAT_POOL;
@@ -90,7 +103,17 @@ static BK_ATTR uint32_t bk_crc(uint32_t c, const uint8_t *b, uint32_t n)   /* zl
     }
     return c;
 }
-static uint32_t bk_addr(uint32_t ph) { return BK_LO + ph * BK_SEC; }
+static unsigned bk_region(uint32_t l) { return l >= BK_FIRST_NLOG; }
+static unsigned bk_first(unsigned region) { return region ? BK_FIRST_NPH : 0u; }
+static unsigned bk_end(unsigned region) { return region ? BK_NPH : BK_FIRST_NPH; }
+static unsigned bk_next(unsigned region, unsigned ph) { return ph + 1u < bk_end(region) ? ph + 1u : bk_first(region); }
+static uint32_t bk_addr(uint32_t ph)
+{
+#ifdef BK_EXT_LO
+    if (ph >= BK_FIRST_NPH) return BK_EXT_LO + (ph - BK_FIRST_NPH) * BK_SEC;
+#endif
+    return BK_LO + ph * BK_SEC;
+}
 static BK_ATTR uint32_t bk_type(uint32_t l) { return l < BK_NOLD ? BK_OBJ0 + l : BK_TYPE_X + l; }
 static BK_ATTR int bk_head(uint32_t ph, bk_hdr_t *h)   /* sector ph's header: its logical sector, -1 none valid */
 {
@@ -101,7 +124,7 @@ static BK_ATTR int bk_head(uint32_t ph, bk_hdr_t *h)   /* sector ph's header: it
     if (h->type >= BK_OBJ0 && h->type < BK_OBJ0 + BK_NOLD) l = h->type - BK_OBJ0;
     else if (h->type >= BK_TYPE_X + BK_NOLD && h->type < BK_TYPE_X + BK_NLOG) l = h->type - BK_TYPE_X;
     else return -1;
-    return (int)l;
+    return (ph >= BK_FIRST_NPH) == bk_region(l) ? (int)l : -1;
 }
 static BK_ATTR int bk_body(uint32_t ph, const bk_hdr_t *h)   /* its payload's CRC holds: 1 */
 {
@@ -117,17 +140,25 @@ static BK_ATTR void bk_init(void)        /* power-on: the current copies (bk_ph,
 {
     struct { uint32_t seq; uint8_t l; } c[BK_NPH];   /* (each sector's header: its logical sector, 0xFF none) */
     bk_hdr_t h;
-    uint32_t ph, l, top = 0, tph = BK_NPH - 1u;
+    uint32_t ph, l;
     bk_ol = -1;
     for (l = 0; l < BK_NLOG; l++) { bk_ph[l] = 0; bk_len[l] = 0; }
+    for (unsigned region = 0; region < BK_NREG; region++) {
+        bk_gen[region] = 0;
+        bk_cur[region] = (uint8_t)bk_first(region);
+    }
     for (ph = 0; ph < BK_NPH; ph++) {
         const int r = bk_head(ph, &h);
         c[ph].l = r < 0 ? 0xFFu : (uint8_t)r;
-        c[ph].seq = h.seq;
-        if (r >= 0 && h.gen != 0xFFFFFFFFu && h.gen >= top) { top = h.gen; tph = ph; }
+        c[ph].seq = r < 0 ? 0u : h.seq;
+        if (r >= 0 && h.gen != 0xFFFFFFFFu) {
+            const unsigned region = bk_region((uint32_t)r);
+            if (h.gen >= bk_gen[region]) {
+                bk_gen[region] = h.gen;
+                bk_cur[region] = (uint8_t)bk_next(region, ph);
+            }
+        }
     }
-    bk_gen = top;
-    bk_cur = (uint8_t)((tph + 1u) % BK_NPH);
     for (l = 0; l < BK_NLOG; l++)
         for (;;) {                       /* (the newest whose payload holds; a broken one dropped, the next older) */
             int b = -1;
@@ -150,12 +181,12 @@ static BK_ATTR int bk_used(uint32_t ph)  /* sector ph holds a current copy, or t
         if (bk_ph[l] == ph + 1u) return 1;
     return 0;
 }
-static BK_ATTR int bk_free(uint32_t *n)  /* the first free sector from bk_cur on (n: how many are free), -1 none */
+static BK_ATTR int bk_free(unsigned region, uint32_t *n)  /* the first free sector in this region, -1 none */
 {
     uint32_t k, f = 0;
     int r = -1;
-    for (k = 0; k < BK_NPH; k++) {
-        const uint32_t ph = (bk_cur + k) % BK_NPH;
+    uint32_t ph = bk_cur[region];
+    for (k = bk_first(region); k < bk_end(region); k++, ph = bk_next(region, ph)) {
         if (!bk_used(ph)) { if (r < 0) r = (int)ph; f++; }
     }
     if (n) *n = f;
@@ -171,7 +202,7 @@ static BK_ATTR void bk_page(uint32_t l, uint32_t pg, uint8_t *b)   /* page pg of
         if (plat_data_read(bk_addr(bk_ph[l] - 1u) + BK_POFF + o, b, k) != 0) k = 0;   /* (a read failing: zeros, the
                                           * verify of the write after it fails or holds what it read) */
     }
-    for (i = k; i < 256u; i++) b[i] = 0;
+    for (i = k; i < 256u; i++) b[i] = bk_ph[l] ? 0 : BK_DEFAULT_BYTE(l, o + i);
 }
 static BK_ATTR int bk_prog(void)         /* the page held into the sector being written, the next one held: 0 = done */
 {
@@ -187,6 +218,7 @@ static BK_ATTR int bk_commit(void)       /* the logical sector open written whol
 {
     bk_hdr_t h, r;
     const uint32_t l = (uint32_t)bk_ol, ph = bk_ow;
+    const unsigned region = bk_region(l);
     int e = 0;
     if (bk_ol < 0) return 0;
     while (!e && bk_opg < BK_NPG) e = bk_prog();
@@ -197,7 +229,7 @@ static BK_ATTR int bk_commit(void)       /* the logical sector open written whol
         h.seq = bk_oseq;
         h.len = BK_PAY;
         h.crc = ~bk_ocrc;
-        h.gen = bk_gen + 1u;
+        h.gen = bk_gen[region] + 1u;
         h.rsv = 0xFFFFFFFFu;
         h.hcrc = ~bk_crc(0xFFFFFFFFu, (const uint8_t *)&h, sizeof h - 4u);
         if (plat_data_write(bk_addr(ph), &h, sizeof h) != 0) e = -3;
@@ -207,8 +239,8 @@ static BK_ATTR int bk_commit(void)       /* the logical sector open written whol
     if (e) return e;
     bk_ph[l] = (uint8_t)(ph + 1u);
     bk_len[l] = (uint16_t)BK_PAY;
-    bk_gen++;
-    bk_cur = (uint8_t)((ph + 1u) % BK_NPH);
+    bk_gen[region]++;
+    bk_cur[region] = (uint8_t)bk_next(region, ph);
     bk_nw[0]++;
     return 0;
 }
@@ -216,9 +248,10 @@ static BK_ATTR int bk_open1(uint32_t l)  /* logical sector l opened: a free sect
 {
     bk_hdr_t h;
     uint32_t ph, s = 0;
-    const int f = bk_free(0);
+    const unsigned region = bk_region(l);
+    const int f = bk_free(region, 0);
     if (f < 0) return -4;
-    for (ph = 0; ph < BK_NPH; ph++)      /* (its next seq: past every header of it, a broken newest one too) */
+    for (ph = bk_first(region); ph < bk_end(region); ph++)  /* past every header, including a broken newest one */
         if (bk_head(ph, &h) == (int)l && h.seq > s) s = h.seq;
     bk_nw[1]++;
     if (plat_data_erase(bk_addr((uint32_t)f)) != 0) return -5;
@@ -233,11 +266,11 @@ static BK_ATTR int bk_open1(uint32_t l)  /* logical sector l opened: a free sect
 static BK_ATTR int bk_open(uint32_t l)   /* as bk_open1, the spare walked on first now and then (the head comment) */
 {
     uint32_t n;
-    const int f = bk_free(&n);
-    if (f >= 0 && n == 1u && bk_gen % BK_ROT == BK_ROT - 1u) {
-        uint32_t k, v;
-        for (k = 1; k < BK_NPH; k++) {   /* (the logical sector in the next sector after the spare) */
-            const uint32_t ph = ((uint32_t)f + k) % BK_NPH;
+    const unsigned region = bk_region(l);
+    const int f = bk_free(region, &n);
+    if (f >= 0 && n == 1u && bk_gen[region] % BK_ROT == BK_ROT - 1u) {
+        uint32_t ph, v;
+        for (ph = bk_next(region, (uint32_t)f); ph != (uint32_t)f; ph = bk_next(region, ph)) {
             for (v = 0; v < BK_NLOG && bk_ph[v] != ph + 1u; v++) {}
             if (v < BK_NLOG) {
                 if (v != l && bk_open1(v) == 0) bk_commit();   /* (failing: the write goes on as without it) */
@@ -297,7 +330,7 @@ static BK_ATTR int bk_read(uint32_t l, uint32_t off, void *dst, uint32_t n)
                 m = len - off < k ? len - off : k;
                 if (plat_data_read(a + BK_POFF + off, d, m) != 0) return -1;
             }
-            for (i = m; i < k; i++) d[i] = 0;
+            for (i = m; i < k; i++) d[i] = a ? 0 : BK_DEFAULT_BYTE(l, off + i);
         }
         d += k; off += k; n -= k;
     }

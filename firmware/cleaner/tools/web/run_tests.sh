@@ -32,6 +32,7 @@ run node "$T/test_bank_core.mjs" "$O/bank.syx" "$O/bank.mid"
 run node "$T/test_bigconv.mjs"
 if [ -n "$WD" ]; then run node "$T/test_waves_core.mjs" "$WD"; else echo "waves core: skipped (no WAVES_DIR)"; fi
 python3 "$T/make_page.py" "$O/page.html" --fwsc "$F" --boot "$B" >/dev/null || fail=1
+run node "$T/test_editor.mjs" "$O/page.html" --elite
 WSOK=; command -v wasm-ld >/dev/null && echo 'int f(void){return 0;}' | clang --target=wasm32 -x c -c - -o /dev/null 2>/dev/null && WSOK=1
 if [ -n "$WSOK" ]; then
     sh "$T/wasm/build.sh" "$O/ws.wasm" -Oz >/dev/null || fail=1
@@ -80,6 +81,7 @@ PYEOF
 python3 "$T/make_page.py" "$O/page_fac.html" --fwsc "$F" --boot "$B" --factory "$O/fact_A.syx" "$O/fact_B.syx" --waves "$O/waves" >/dev/null || fail=1
 run node "$T/test_factory.mjs" "$O/page_fac.html" "$O/page.html"
 PW=; node -e 'require("playwright")' 2>/dev/null && PW=1
+[ -z "$PW" ] || run node "$T/test_organizer.mjs" "$O/page.html" --elite
 for P in $PAGES; do
     echo "-- $P.html"
     run node "$T/test_ui.mjs" "$O/$P.html"
