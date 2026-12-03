@@ -5188,12 +5188,34 @@ static UI_LATE void fv_load(void);
 #include "elite_pad_store.h"
 static uint16_t elite_saved_pads, elite_multi_pads;
 #define EL_HOLD_OFF 3112u             /* immediately past the favorites in OBJ_LSET */
+#define EL_KNOB_OFF (EL_HOLD_OFF + 4u)
+#define EL_KNOB_COUNT 8u
+#define EL_KNOB_V1 0x31424E4Bu         /* KNB1 */
+typedef struct {
+    uint32_t tag;
+    uint16_t code[EL_KNOB_COUNT];      /* zero = default; otherwise the parameter's byte + 1 */
+} elite_knob_map;
+_Static_assert(EL_KNOB_OFF + sizeof(elite_knob_map) <= LS_MAXB, "Elite knob map fits after the latch setting");
+static elite_knob_map elite_knobs;
+enum { EL_KNOBS_SAVED, EL_KNOBS_PENDING, EL_KNOBS_FAILED };
+static uint8_t elite_knobs_status;
 static uint8_t elite_replace, elite_mode_dirty;
+
+static void elite_knob_load(void)
+{
+    if (plat_store_read(OBJ_LSET, EL_KNOB_OFF, &elite_knobs, sizeof elite_knobs) != (int)sizeof elite_knobs ||
+        elite_knobs.tag != EL_KNOB_V1)
+        elite_knobs = (elite_knob_map){.tag = EL_KNOB_V1};
+    for (unsigned k = 0; k < EL_KNOB_COUNT; ++k)
+        if (elite_knobs.code[k] > SH_LEN) elite_knobs.code[k] = 0;
+}
+
 static void elite_pad_scan(void)
 {
     elite_pad_v1 old;
     uint8_t mode;
     elite_replace = plat_store_read(OBJ_LSET, EL_HOLD_OFF, &mode, 1) == 1 && mode == 1;
+    elite_knob_load();
     elite_saved_pads = elite_multi_pads = 0;
     for (unsigned p = 0; p < FV_N; p++) {
         if (elite_pad_read(p, &elite_pad_buf)) elite_multi_pads |= 1u << p;
@@ -5714,7 +5736,8 @@ static struct {
                                           * octave down) */
 #define OC_PAIR_MS 300u                  /* OCT- and OCT+: the second within this of the first is the pair (quick_panic) */
 #define OC_HOLD_MS 300u                  /* the pair held this long (both down): PANIC */
-enum { V_QUICK, V_LIST, V_MENU, V_GLIST, V_GROUP, V_GLO, V_PLAY, V_PLAYED, V_SAVE, V_NAME, V_SEQ, V_DRUM, V_KIT, V_LNCH };   /* (V_QUICK
+enum { V_QUICK, V_LIST, V_MENU, V_GLIST, V_GROUP, V_GLO, V_PLAY, V_PLAYED, V_SAVE, V_NAME, V_SEQ, V_DRUM, V_KIT, V_LNCH,
+       V_ELITE, V_ELITE_ASSIGN, V_ELITE_GLO };  /* (V_QUICK
                                           * at power-on: HOME; V_PLAY PLAY mode, V_PLAYED its assignment editor; V_SAVE
                                           * SAVE's slot list, V_NAME its name editor; V_SEQ the sequencer's page, V_DRUM
                                           * the drum sequencer's; V_KIT GLO's drum kit; V_LNCH the pattern launcher,
@@ -6738,6 +6761,12 @@ static void glist_go(uint32_t cur)
     ui.gcur = (uint8_t)cur;
     view_reset();
 }
+static uint32_t glist_extra(void)         /* Elite's knob assignments precede the Matrix slots */
+{
+    return FM1_BOARD_SMK37 && ui.menu == M_MTX;
+}
+static uint32_t glist_count(void) { return U_MENU[ui.menu].ng + glist_extra(); }
+
 static void menu_go(uint32_t m)          /* a menu's blocks, at the place last left (no blocks: its groups) */
 {
     if (ui.view == V_MENU && ui.menu == m) ui.mpos[m] = 0;   /* (its button again: the first block) */
@@ -6755,7 +6784,7 @@ static void group_go(uint32_t g, uint32_t pos)
 static void menu_up(void)                /* one level up: a group to its menu's list, the list to its EDIT, a menu to
                                           * HOME */
 {
-    if (ui.view == V_GROUP) glist_go(ui.grp - menu_g0(ui.menu));
+    if (ui.view == V_GROUP) glist_go(ui.grp - menu_g0(ui.menu) + glist_extra());
     else if (ui.view == V_GLIST && U_MENU[ui.menu].nb) { ui.view = V_MENU; rl_go(rl_n() - 2u); }
     else qa_go(0);
 }
@@ -7969,6 +7998,7 @@ static void gv_item(uint32_t i, char *t, char *pre, uint32_t *fl)
     else gv_text(ui.gch, i, t);
 }
 
+#if !FM1_BOARD_SMK37
 static void glo_open(void)               /* GLO's button: its first page (again: the same) */
 {
     if (ui.view == V_GLO && ui.gch == G_SEARCH) gd_close();
@@ -7978,6 +8008,7 @@ static void glo_open(void)               /* GLO's button: its first page (again:
     ui.gch = G_NONE;
     view_reset();
 }
+#endif
 static UI_LATE void glo_up(void)                 /* HOME (BACK: REC): a value's list closed (the value as before), a page to
                                           * the one above (on its line), the first to HOME */
 {
@@ -8003,20 +8034,67 @@ static UI_LATE void glo_up(void)                 /* HOME (BACK: REC): a value's 
 }
 static UI_LATE void kit_open(void);
 static UI_LATE void sq_def_sync(void);
-static UI_LATE void glo_rec(void)                /* REC on the cursor's line */
+
+/* The order of KEY LIGHTS is the panel's ON, NIGHT, OFF. The other
+ * switches use 0/1; -1 means the cell is not a switch. */
+static int32_t glo_switch_value(uint32_t g)
 {
-    uint32_t g;
-    if (ui.gch == G_SEARCH) { gd_rec(); return; }
-    if (ui.gch == G_CC) {                /* (BACK: up; 1.19.6: a line's number, RESET ALL: cm_rec) */
+    switch (g) {
+    case G_THRU: return set.thru != 0;
+    case G_KEYL: return set.key_dark == KL_NIGHT ? 1 : set.key_dark == KL_OFF ? 2 : 0;
+    case G_ASAVE: return (set.md_pad & MD_AUTO) != 0;
+    case G_VCC: return set.vol_cc != 0;
+    case G_IUSB: case G_ITRS: case G_IBT:
+        return !(set.in_off & (1u << (g == G_IUSB ? PORT_USB : g == G_ITRS ? PORT_TRS : PORT_BLE)));
+    case G_SPARP: case G_SKLAT: case G_SRQ: case G_SDOUT:
+        return SQ_FON(set.sq_def, 1u << (g - G_SPARP)) != 0;
 #ifdef HYB_MULTI
-        cm_rec();
-#else
-        if (ui.gpos >= cc_n()) glo_up();
+    case G_CLKL: return !(set.ck_fl & CK_FL_UNLOCK);
 #endif
+#ifdef HYB_VELO
+    case G_VON: return !(set.ve_fl & VE_OFF);
+    case G_VDRUM: return (set.ve_fl & VE_DRUM) != 0;
+#endif
+    default: return -1;
+    }
+}
+
+static void glo_switch_set(uint32_t g, uint32_t value)
+{
+    switch (g) {
+    case G_THRU: set.thru = (uint8_t)value; break;
+    case G_KEYL: set.key_dark = (uint8_t)(value == 1u ? KL_NIGHT : value == 2u ? KL_OFF : KL_ON); break;
+    case G_VCC: set.vol_cc = (uint8_t)value; break;
+    case G_IUSB: case G_ITRS: case G_IBT:
+        set.in_off ^= (uint8_t)(1u << (g == G_IUSB ? PORT_USB : g == G_ITRS ? PORT_TRS : PORT_BLE));
+        ev_put(0xB0u, 123u, 0u);         /* their note-offs no longer come */
+        break;
+    case G_SPARP: case G_SKLAT: case G_SRQ: case G_SDOUT:
+        set.sq_def ^= (uint8_t)(1u << (g - G_SPARP));
+        sq_def_sync();
+        break;
+#ifdef HYB_MULTI
+    case G_CLKL: set.ck_fl ^= CK_FL_UNLOCK; break;
+#endif
+#ifdef HYB_VELO
+    case G_VON: case G_VDRUM: set.ve_fl ^= (uint8_t)(g == G_VON ? VE_OFF : VE_DRUM); break;
+#endif
+    case G_ASAVE: {                     /* AUTO SAVE is written by itself */
+        settings_t s;
+        set.md_pad ^= MD_AUTO;
+        settings_load(&s);
+        s.md_pad = (uint8_t)((s.md_pad & ~MD_AUTO) | (set.md_pad & MD_AUTO));
+        if (store_save(OBJ_SETTINGS, &s, sizeof s) != 0) app_say("Save", "FAILED");
         return;
     }
-    if (ui.gch) { ui.gch = G_NONE; return; }   /* (the value kept) */
-    g = GLO_PAGE[ui.gpage][ui.gpos];
+    default: return;
+    }
+    glo_touch();
+}
+
+static UI_LATE void glo_activate(uint32_t g)    /* ENTER on a settings item */
+{
+    const int32_t sw = glo_switch_value(g);
     if (glo_page_of(g) != GP_TOP) {      /* (a page) */
         ui.gpage = (uint8_t)glo_page_of(g);
         ui.gpos = 0;
@@ -8024,9 +8102,6 @@ static UI_LATE void glo_rec(void)                /* REC on the cursor's line */
         if (ui.gpage == GP_VCAL) ve_cal_clear();   /* (CALIBRATE: nothing struck yet) */
 #endif
 #ifdef HYB_VELO
-    } else if (g == G_VON || g == G_VDRUM) {   /* (VELOCITY ON / OFF, DRUM ACC RAW / VELOCITY) */
-        set.ve_fl ^= (uint8_t)(g == G_VON ? VE_OFF : VE_DRUM);
-        glo_touch();
     } else if ((g >= G_VK0 && g <= G_VK6) || g == G_VSKIP || g == G_VNORM || g == G_VRST) {   /* (CALIBRATE's) */
         vg_rec(g);
         return;
@@ -8042,36 +8117,8 @@ static UI_LATE void glo_rec(void)                /* REC on the cursor's line */
     } else if (glo_value(g)) {
         ui.gch = (uint8_t)g;
         ui.gold = (int8_t)gv_get(g);
-    } else if (g == G_THRU) {
-        set.thru = (uint8_t)!set.thru;
-        glo_touch();
-#ifdef HYB_MULTI
-    } else if (g == G_CLKL) {            /* (1.19.5) CLK LOCK: ck_lock takes it at its next block */
-        set.ck_fl ^= CK_FL_UNLOCK;
-        glo_touch();
-#endif
-    } else if (g == G_KEYL) {
-        set.key_dark = (uint8_t)(set.key_dark == KL_ON ? KL_NIGHT : set.key_dark == KL_NIGHT ? KL_OFF : KL_ON);   /* (ON,
-                                          * NIGHT, OFF: 1.18C43) */
-        glo_touch();
-    } else if ((g >= G_SPARP && g <= G_SRQ) || g == G_SDOUT) {   /* (GLO > SEQ's defaults, 1.14: no pattern saved
-                                          * changes; 1.19.3: DRUM OUT, no pattern's) */
-        set.sq_def ^= (uint8_t)(1u << (g - G_SPARP));
-        sq_def_sync();
-        glo_touch();
-    } else if (g == G_ASAVE) {           /* (AUTO SAVE: itself saved at once, alone; the rest as the rule says) */
-        settings_t s;
-        set.md_pad ^= MD_AUTO;
-        settings_load(&s);
-        s.md_pad = (uint8_t)((s.md_pad & ~MD_AUTO) | (set.md_pad & MD_AUTO));
-        if (store_save(OBJ_SETTINGS, &s, sizeof s) != 0) app_say("Save", "FAILED");
-    } else if (g == G_VCC) {
-        set.vol_cc = (uint8_t)!set.vol_cc;
-        glo_touch();
-    } else if (g >= G_IUSB && g <= G_IBT) {
-        set.in_off ^= (uint8_t)(1u << (g == G_IUSB ? PORT_USB : g == G_ITRS ? PORT_TRS : PORT_BLE));
-        ev_put(0xB0u, 123u, 0u);         /* (a port off: its notes off, their note-offs no longer come) */
-        glo_touch();
+    } else if (sw >= 0) {
+        glo_switch_set(g, g == G_KEYL ? (uint32_t)(sw + 1) % 3u : (uint32_t)!sw);
     } else if (g == G_AUTO) {
         set.ble_auto = (uint8_t)!set.ble_auto;
         if (set.ble_auto) { ar.stop = 0; ar.fails = 0; ar.next = plat_ms(); }   /* (on: an attempt soon) */
@@ -8106,6 +8153,20 @@ static UI_LATE void glo_rec(void)                /* REC on the cursor's line */
         ui.gpos = 0;
     }
     view_reset();
+}
+static UI_LATE void glo_rec(void)                /* REC on the cursor's line */
+{
+    if (ui.gch == G_SEARCH) { gd_rec(); return; }
+    if (ui.gch == G_CC) {
+#ifdef HYB_MULTI
+        cm_rec();
+#else
+        if (ui.gpos >= cc_n()) glo_up();
+#endif
+        return;
+    }
+    if (ui.gch) { ui.gch = G_NONE; return; }   /* the value kept */
+    glo_activate(GLO_PAGE[ui.gpage][ui.gpos]);
 }
 static int glo_choosing(void) { return ui.view == V_GLO && ui.gch && ui.gch != G_SEARCH && ui.gch != G_CC; }
 static void glo_select(int32_t e)        /* SELECT (K1 in a value's list) */
@@ -8294,8 +8355,18 @@ static void glo_lcd(char *a, char *v)    /* the LCD strip in GLO: the page and t
     }
 }
 
+#if FM1_BOARD_SMK37
+static void elite_knob_open(void);
+static void elite_knob_rec(void);
+#endif
 static int qa_rec(void)                  /* REC in the lists and on EDIT / BACK: 1 = taken (no Bluetooth then) */
 {
+#if FM1_BOARD_SMK37
+    if (ui.view == V_ELITE_ASSIGN) {
+        elite_knob_rec();
+        return 1;
+    }
+#endif
     if (ui.view == V_GLO) {
         glo_rec();
         ui.d_rows = ui.d_lcd = 1;
@@ -8313,8 +8384,11 @@ static int qa_rec(void)                  /* REC in the lists and on EDIT / BACK:
         return 1;
     }
     if (ui.view == V_GLIST) {
-        if (ui.gcur >= U_MENU[ui.menu].ng) menu_up();
-        else group_go(menu_g0(ui.menu) + ui.gcur, 0);
+#if FM1_BOARD_SMK37
+        if (glist_extra() && !ui.gcur) { elite_knob_open(); return 1; }
+#endif
+        if (ui.gcur >= glist_count()) menu_up();
+        else group_go(menu_g0(ui.menu) + ui.gcur - glist_extra(), 0);
         return 1;
     }
     if (ui.view == V_QUICK && ui.qpos == qa_count() + 1u) {   /* EDIT: the list's slots */
@@ -8372,7 +8446,7 @@ static void qa_select(int32_t e)         /* SELECT */
         if (p != ui.pos) rl_go((uint32_t)p);
         return;
     }
-    if (ui.view == V_GLIST) ui.gcur = (uint8_t)clamp((int32_t)ui.gcur + e, 0, (int32_t)U_MENU[ui.menu].ng);
+    if (ui.view == V_GLIST) ui.gcur = (uint8_t)clamp((int32_t)ui.gcur + e, 0, (int32_t)glist_count());
     else if (ul.choosing) ul.ch = (int8_t)clamp(ul.ch + e, -1, (int32_t)U_NBLK - 1);   /* EMPTY, then the blocks */
     else ul.cur = (uint8_t)clamp((int32_t)ul.cur + e, 0, (int32_t)QA_SLOTS);
     ui.d_rows = ui.d_lcd = 1;
@@ -8401,6 +8475,10 @@ static UI_LATE void mxl_item(uint32_t i, char *t, char *pre, uint32_t *fl)   /* 
                                           * group's name, a light (lit: in use), the destination's short name */
 {
     char nm[12];
+#if FM1_BOARD_SMK37
+    if (!i) { text_cat(t, "KNOB ASSIGN"); return; }
+    --i;
+#endif
     gl_item(i, t, pre, fl);
     if (i >= MX_N) return;
     *fl |= LS_LED;
@@ -8507,6 +8585,10 @@ static UI_LATE int pv_col_ok(uint32_t by)        /* PLAY mode: a turn of byte by
 }
 
 static uint8_t o3_last = 2u;             /* osc 3's mode before it was switched off (saw when none) */
+#if FM1_BOARD_SMK37
+#define ELITE_ARP_MODE 129u
+static uint8_t elite_arp_last[2] = {1u, 1u};  /* each part's last active mode, UP until a mode is used */
+#endif
 /* a list knob (0.91): the first detent after a pause shows the parameter's list of values alone, its value as it
  * is; the detents while that list is up change it. Armed = the list up for this parameter (ui.vl_p, ui.vl_until):
  * the list's time over, another knob turned or a button that closes it (overlay_off) and the next turn shows again.
@@ -8530,6 +8612,13 @@ static UI_LATE int vl_first(const u_param_t *p, int32_t col, uint32_t now)
  * extension and the shimmer's targets: shx_sync; the name, 240..249: the panel's alone) */
 static UI_LATE void edit_set(uint32_t by, uint32_t v, uint32_t now)
 {
+#if FM1_BOARD_SMK37
+    if (by == ELITE_ARP_MODE) {
+        const uint32_t mode = v ? v : shadow[by];
+        if (mode && mode < sizeof EN_ARP / sizeof EN_ARP[0] - 1u)
+            elite_arp_last[ed_part] = (uint8_t)mode;
+    }
+#endif
 #ifdef HYB_MULTI
     if (by == TP_BYTE) {                 /* (1.18: the global tempo, either part's knob or the remote editor: both
                                           * parts' panel bytes, the engines, GLO's settings to save; no undo step, no
@@ -8619,8 +8708,13 @@ static void param_turn(const u_param_t *p, uint32_t k, int32_t e, int32_t col)
  * K1 cutoff, K2 resonance, K3 amp attack, K4 amp release, SELECT the smart choice, PRESET LFO 1's rate, ALGO LFO 2's.
  * The smart choice (play_smart, taken when PLAY mode starts and at a patch change in it): the first the patch uses of
  * osc 1's PW (its shape on the square side), the FM amount (above 0), sync (on); else the PW */
-#define pl_tab sq_ush.pl                 /* the parameters to choose from (the editor's list), in the menus' order:
-                                          * U_ROW's row x 4 + knob, each byte once */
+/* The Elite's USB editor can ask for the list while the sequencer draws
+ * from sq_ush. Keep the two separate on that board. */
+#if FM1_BOARD_SMK37
+static PL_T pl_tab[sizeof sq_ush.pl / sizeof sq_ush.pl[0]] PLAT_POOL;
+#else
+#define pl_tab sq_ush.pl
+#endif
 static uint32_t pl_n;
 static const u_param_t *pl_p(uint32_t i) { return &U_ROW[pl_row(pl_tab[i])].p[pl_tab[i] & 3u]; }
 static UI_LATE void pl_add_row(uint32_t r)
@@ -12703,7 +12797,7 @@ static UI_LATE int sv_lit(void)                  /* SAVE's light (AUTO SAVE OFF)
 {
     if (ui.view == V_SEQ || ui.view == V_DRUM) return JR_ANY;
     if (ui.view == V_KIT) return kv.dirty_t != 0;
-    if (ui.view == V_GLO) return ui.glo_t != 0 && (plat_ms() & 512u) != 0;   /* (unsaved settings: SAVE blinks, ~1 Hz, 50 %,
+    if (ui.view == V_GLO || ui.view == V_ELITE_GLO) return ui.glo_t != 0 && (plat_ms() & 512u) != 0;   /* (unsaved settings: SAVE blinks, ~1 Hz, 50 %,
                                                      * unlike the steady light of patch / pattern edits) */
     return sv_unsaved();
 }
@@ -12711,7 +12805,7 @@ static UI_LATE void sv_page(void)                /* SAVE on a sequencer's page, 
                                           * (0.67; 0.65-0.66: all that waited, "Saved ALL"); the beat running: at its
                                           * stop (after 1.00, sp_idle) */
 {
-    if (ui.view == V_GLO) pv_pend();
+    if (ui.view == V_GLO || ui.view == V_ELITE_GLO) pv_pend();
     if (ui.view == V_SEQ || ui.view == V_DRUM) sp_button();
     else if (ui.view == V_KIT) {
         const int w = kv.dirty_t != 0;
@@ -14039,12 +14133,16 @@ static UI_LATE int lt_frame(uint32_t now, uint32_t act, uint32_t red, uint32_t l
     lt_out(now, bl, bm, bd, kl, km, kd, fk, lv, red, force);
     return 1;
 }
+#if FM1_BOARD_SMK37
+#include "elite_glo.c"
+#endif
 #ifdef HYB_MULTI
 UI_LATE                                  /* (the USB build: after all the code, so the flash's code before the engine's
                                           * stays short enough for the RAM reverb's call into it, UI_LATE's note) */
 #endif
 #if FM1_BOARD_SMK37
 #include "elite_panel.c"
+#include "elite_partsw.c"
 #endif
 static void input(void)
 {
@@ -14133,11 +14231,18 @@ static void input(void)
             ui.shift_used = 1;           /* (pressed with OCT- down: its release no octave) */
         if (pk.ask && k != B_REC && k != B_HOME) { pk.ask = 0; ui.d_lcd = 1; }   /* (1.18C33: the question taken back) */
 #if FM1_BOARD_SMK37
-        if (k == B_HOME && !shift) {
-            if (fv.ed) fv_home();
-            overlay_off();
-            qa_go(0);
-            ui.plist_until = 0;
+        if (ui.view == V_ELITE_GLO || elite_glo_nested()) {
+            if (k == B_HOME) { elite_glo_back(); continue; }
+            if (k == B_REC)  { elite_glo_enter(); continue; }
+        }
+        if (k == B_HOME && !shift) {     /* (PATCH: HOME on its release, elite_partsw.c; held, OCT- / OCT+ pick the part) */
+            elite_patch_press(btn);
+            continue;
+        }
+        if (k != B_HOME && k != B_OCTDN && k != B_OCTUP) elite_patch_other();
+        if ((k == B_OCTDN || k == B_OCTUP) && elite_part_combo(k)) continue;
+        if (k == B_EDIT && ui.view == V_ELITE_ASSIGN) {
+            elite_knob_back();
             continue;
         }
 #endif
@@ -14154,6 +14259,9 @@ static void input(void)
             played_go();
         } else if ((m = menu_button(k)) < U_NMENU) {   /* a menu's button: its blocks (SEL again: its other page) */
             overlay_off();
+#if FM1_BOARD_SMK37
+            if (elite_edit_button(m)) continue;
+#endif
             menu_go(m);
         } else if (k == B_HOME && home_undo(shift, btn)) {   /* SHIFT + HOME: undo (a sequencer's page: its
                                           * pattern's) */
@@ -14196,10 +14304,15 @@ static void input(void)
             else { seq_play(1); pm_rel = 4; }
         } else if (k == B_GLO) {         /* the global settings */
             overlay_off();
+#if FM1_BOARD_SMK37
+            elite_glo_open();
+#else
             glo_open();
+#endif
         } else if (k == B_SEQ) {         /* the step sequencer (sq_*) */
             sq_button((int)shift);
-        } else if (k == B_SAVE && (ui.view == V_SEQ || ui.view == V_DRUM || ui.view == V_KIT || ui.view == V_GLO)) {
+        } else if (k == B_SAVE && (ui.view == V_SEQ || ui.view == V_DRUM || ui.view == V_KIT ||
+                                  ui.view == V_GLO || ui.view == V_ELITE_GLO)) {
             sv_page();                   /* (a sequencer's page: its patterns, asked; the kit's: the kit; GLO: its
                                           * settings, 0.67) */
         } else if (k == B_SAVE) {        /* the user banks' slots (sv_*); what else waits saved with it (0.65) */
@@ -14211,6 +14324,10 @@ static void input(void)
         } else if (k == B_REC && sv_on()) {
             ui.rec_t = 0;
             sv_rec();
+#if FM1_BOARD_SMK37
+        } else if (k == B_REC && ui.view == V_ELITE && elite_edit_part_a()) {
+            part_edit(0);
+#endif
         } else if (k == B_REC && (overlay_off(), qa_rec())) {
             ui.rec_t = 0;                /* (the menus and lists: not Bluetooth) */
         } else if (k == B_REC && FM1B_BLE) {
@@ -14264,6 +14381,9 @@ static void input(void)
         home_tap = 0;
     }
 #endif
+#if FM1_BOARD_SMK37
+    elite_patch_poll(btn);
+#endif
     if (ui.oc_pair) {                    /* the pair: both held OC_HOLD_MS from the second's press, PANIC (once); both
                                           * up, over */
         const uint32_t both = (btn >> B_OCTDN & 1u) && (btn >> B_OCTUP & 1u);
@@ -14285,6 +14405,10 @@ static void input(void)
             if (ui.view == V_DRUM) dr_arm(); else if (ui.view == V_SEQ) sq_arm(); else hold_toggle(ui.keys);
         }
     }
+#if FM1_BOARD_SMK37
+    if (ui.view == V_ELITE) elite_edit_knobs();
+    if (ui.view == V_ELITE_GLO) elite_glo_knobs();
+#endif
     if ((e = plat_enc(EN_PRESET)) != 0 && ui.view == V_PLAY && shift) {
         play_turn(5u, e);                /* (PLAY mode: SHIFT + PRESET its control, the patch stays) */
     } else if (e != 0 && ui.view == V_PLAY) {
@@ -14310,6 +14434,10 @@ static void input(void)
         play_turn(4u, e);
     } else if (e != 0 && fv.ed) {
         fe_turn(e);                      /* (1.18C33: the favorites editor: as PRESET) */
+#if FM1_BOARD_SMK37
+    } else if (e != 0 && ui.view == V_ELITE_ASSIGN) {
+        elite_knob_select(ui.pch ? knob_steps(4u, e) : e);
+#endif
     } else if (e != 0 && ui.view == V_PLAYED) {
         played_select(e);
     } else if (e != 0 && sv_on()) {
@@ -14322,7 +14450,7 @@ static void input(void)
         dr_knob(4u, e);
     } else if (e != 0 && ui.view == V_KIT) {
         kit_knob(4u, e);
-    } else if (e != 0) {
+    } else if (e != 0 && ui.view != V_ELITE && ui.view != V_ELITE_GLO) {
         overlay_off();
         qa_select(e);
     }
@@ -14411,21 +14539,22 @@ static void input(void)
         if (now != lg_ms || keys != lg_k || btn != lg_b) {
         lg_ms = now; lg_k = keys; lg_b = btn;
         const uint32_t v = ui.view, nav = v != V_PLAY && (v != V_QUICK || ui.qpos != 0u),
-                       inmenu = v == V_MENU || v == V_GLIST || v == V_GROUP, run = SQ_RUNS || dr.run,
+                       inmenu = v == V_MENU || v == V_GLIST || v == V_GROUP || v == V_ELITE, run = SQ_RUNS || dr.run,
                        red = pm_on && !run;   /* (1.18C43: PLAY mode on, the transport stopped: PLAY red; running:
                                           * green on each beat, sq_beat) */
         const int32_t it = v == V_MENU || v == V_GROUP ? rl_item(ui.pos) : RL_NONE;
         shift = (btn >> B_OCTDN & 1u) && plat_ms() - ui.shift_t >= SHIFT_HOLD_MS && !ui.oc_pair;
-        lb = btn | (inmenu ? 1u << U_MENU[ui.menu].btn : v == V_GLO || v == V_KIT ? 1u << B_GLO : 0u)
+        lb = btn | (inmenu ? 1u << U_MENU[ui.menu].btn : v == V_GLO || v == V_KIT || v == V_ELITE_GLO ? 1u << B_GLO : 0u)
                   | (shift || v == V_LIST || v == V_GLIST || v == V_GROUP || v == V_GLO || v == V_PLAYED || v == V_SAVE || v == V_NAME
-                     || v == V_KIT ? 1u << B_HOME : 0u)
-                  | (v == V_LIST || v == V_GLIST || it == RL_EDIT || it == RL_BACK || (v == V_GLO && !gd_idle()) || v == V_PLAYED
+                     || v == V_KIT || v == V_ELITE_GLO ? 1u << B_HOME : 0u)
+                  | (v == V_LIST || v == V_GLIST || it == RL_EDIT || it == RL_BACK || (v == V_GLO && !gd_idle())
+                     || v == V_PLAYED || v == V_ELITE_ASSIGN || v == V_ELITE_GLO
                      || (v == V_KIT && kv.ask)
                      || (v == V_QUICK && ui.qpos == qa_count() + 1u) || v == V_SAVE || v == V_NAME || (v == V_DRUM ? sqv.rec : v == V_SEQ ? sqv.arec : hold_on)
                      ? 1u << B_REC : 0u)
                   | (((em_edited(set.patch) || sx_edit) && !nav) || v == V_SAVE || v == V_NAME
                      || (!(set.md_pad & MD_AUTO) && sv_lit()) ? 1u << B_SAVE : 0u) | (shift || (pm_on ? !run || sq_beat() : run) ? 1u << B_PLAY : 0u)
-                  | (v == V_SEQ || v == V_DRUM ? 1u << B_EDIT : 0u)   /* (their EDIT list) */
+                  | (v == V_SEQ || v == V_DRUM || v == V_ELITE_ASSIGN ? 1u << B_EDIT : 0u)   /* (their EDIT list) */
                   | (v == V_SEQ || v == V_DRUM ? sq_blk_lights(v == V_DRUM)
                      : oct_lights());   /* (the sequencers' pages: the blocks left / right to go to) */
         lb |= arp_beat(now);             /* (the arpeggiator on: ARP lit on each beat) */
@@ -14531,6 +14660,7 @@ static uint32_t lcd_mode(uint32_t now)   /* 0 a message, 1 the parameter, 2 the 
     if (ui.plist_until) return 2u;       /* (the patch list: the patch) */
     if (ui.lastp && ui.edit_t && (int32_t)(now - ui.edit_t) < (int32_t)LCD_EDIT_MS) return 1u;   /* (signed: edit_t is
                                           * now | 1, 1.18C46) */
+    if (ui.view == V_ELITE || ui.view == V_ELITE_GLO) return 3u;
     if (row_on() < 0) return 2u;         /* (HOME and the lists: no block) */
     return 3u;                           /* (a block: its name; the patch only on HOME) */
 }
@@ -14675,12 +14805,18 @@ static int list_up(void)
         ls_set(pc_item, pl_n + 2u, ui.psel);
     else if (ui.view == V_PLAYED)
         ls_set(pe_item, PC_N + 1u, ui.pcur);
+#if FM1_BOARD_SMK37
+    else if (ui.view == V_ELITE_ASSIGN && ui.pch)
+        ls_set(elite_knob_choice_item, elite_knob_choices(), ui.psel);
+    else if (ui.view == V_ELITE_ASSIGN)
+        ls_set(elite_knob_list_item, EL_KNOB_COUNT + 1u, ui.pcur);
+#endif
     else if (ui.view == V_LIST && ul.choosing)
         ls_set(ch_item, U_NBLK + 1u, (uint32_t)(ul.ch + 1));
     else if (ui.view == V_LIST)
         ls_set(qa_item, QA_SLOTS + 1u, ul.cur);
     else if (ui.view == V_GLIST)
-        ls_set(ui.menu == M_MTX ? mxl_item : gl_item, U_MENU[ui.menu].ng + 1u, ui.gcur);
+        ls_set(ui.menu == M_MTX ? mxl_item : gl_item, glist_count() + 1u, ui.gcur);
     else if (se_on() && sqv.cp)          /* (a sequencer's EDIT > COPY TO) */
         ls_set(cp_item, cp_n(), sqv.cp - 1u);
     else if (se_on())                    /* (a sequencer's EDIT list) */
@@ -14793,6 +14929,9 @@ static void fx_follow(void)
         if (it >= 0) ui.sec = (uint32_t)it;
         ui.d_rows = ui.d_lcd = 1;
     }
+#if FM1_BOARD_SMK37
+    if (ui.view == V_ELITE && ui.menu == M_FX) ui.d_rows = ui.d_lcd = 1;
+#endif
     cls = (uint8_t)c;
     nb = (uint8_t)n;
 }
@@ -14846,6 +14985,22 @@ static void draw(void)
         } else if (m == 1) {
             p_name(ui.lastp, a);
             strip_text(ui.lastp, shadow[p_byte(ui.lastp)], v);
+#if FM1_BOARD_SMK37
+        } else if (m == 3 && ui.view == V_ELITE_GLO) {
+            char t[6];
+            text_cat(a, EG_SECTIONS[eg.section].name);
+            put_sint(v, (int32_t)eg.page + 1, 0);
+            text_cat(v, "/");
+            put_sint(t, EG_SECTIONS[eg.section].pages, 0);
+            text_cat(v, t);
+        } else if (m == 3 && ui.view == V_ELITE) {
+            char t[6];
+            text_cat(a, elite_edit_current().title);
+            put_sint(v, (int32_t)ui.pos + 1, 0);
+            text_cat(v, "/");
+            put_sint(t, (int32_t)elite_edit_count(ui.menu), 0);
+            text_cat(v, t);
+#endif
         } else if (m == 3) {             /* the block: its name, its place in the list */
             char t[6];
             uint32_t pos = ui.view == V_QUICK ? ui.qpos : ui.pos + 1u,
@@ -14877,9 +15032,15 @@ static void draw(void)
             }
         } else if (ui.view == V_QUICK && ui.qpos > qa_count())   /* the EDIT entry */
             text_cat(a, "EDIT");
+#if FM1_BOARD_SMK37
+        else if (ui.view == V_ELITE_ASSIGN) {
+            text_cat(a, "KNOB ASSIGN");
+            text_cat(v, ui.pcur < EL_KNOB_COUNT ? elite_knob_names[ui.pcur] : "BACK");
+        }
+#endif
         else if (ui.view == V_GLIST) {   /* a menu's groups: the menu, the line under the cursor */
             text_cat(a, U_MENU[ui.menu].name);
-            text_cat(v, ui.gcur < U_MENU[ui.menu].ng ? "EDIT" : "BACK");
+            text_cat(v, glist_extra() && !ui.gcur ? "KNOB ASSIGN" : ui.gcur < glist_count() ? "EDIT" : "BACK");
         } else if (ui.view == V_MENU || ui.view == V_GROUP) {   /* on EDIT or BACK */
             text_cat(a, ui.view == V_GROUP ? U_GRP[ui.grp].name : U_MENU[ui.menu].name);
             text_cat(v, rl_item(ui.pos) == RL_EDIT ? "EDIT" : "BACK");
@@ -14989,6 +15150,21 @@ static void draw(void)
         lit.it = lit.dim = -1;           /* (the places drawn below say theirs) */
         led[0].lfo = led[1].lfo = -1;    /* (the rows drawn below say theirs) */
         if (ui.view != V_QUICK || qa_on_module()) lcd_fill(4, UI_ROW0_Y + UI_ROW_H, 232, UI_ROW1_Y - UI_ROW0_Y - UI_ROW_H, U_BG);
+#if FM1_BOARD_SMK37
+        if (ui.view == V_ELITE_GLO) {
+            draw_body(UI_ROW0_Y, UI_BODY_H, elite_glo_body);
+        } else if (ui.view == V_ELITE) {
+            const elite_edit_page page = elite_edit_current();
+            lit.it = page.row[0];
+            lit.dim = page.row[1];
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                const int32_t row = page.row[slot], y = slot ? UI_ROW1_Y : UI_ROW0_Y;
+                led_place(slot, row, 1, y);
+                if (row >= 0) draw_row((uint32_t)row, 1, shadow, y, slot, ui.last - (int32_t)(slot * 4u));
+                else lcd_fill(4, (uint32_t)y, 232, UI_ROW_H, U_BG);
+            }
+        } else
+#endif
         if (ui.view == V_MENU || ui.view == V_GROUP) {   /* the lit place, the next below it (a matrix assign: its
                                                      * source and destination in full) */
             int32_t it = rl_item(ui.pos);
@@ -15538,6 +15714,9 @@ UI_SMALL void app_frame(void)
     kit_idle(now);
     sp_idle();                           /* (the patterns asked to save at the stop; SAVE's question over) */
     fv_idle(now);                        /* (1.18C33: the favorites: the editor, a write) */
+#if FM1_BOARD_SMK37
+    elite_knob_flush();
+#endif
     if (ui.glo_t && !store_wait() && (int32_t)(now - ui.glo_t) >= (int32_t)GLO_SAVE_MS) {   /* GLO's settings: saved
                                           * once they rest and all is idle (store_wait; the main loop) */
         ui.glo_t = 0;
@@ -15548,6 +15727,12 @@ UI_SMALL void app_frame(void)
         static uint32_t t_batt;
         if (now - t_batt >= 1000u) { t_batt = now; ui.d_lcd = 1; }
     }
+#if FM1_BOARD_SMK37
+    if (ui.view == V_ELITE_GLO && eg.section == EG_ABOUT) {
+        static uint32_t t_diag;
+        if (now - t_diag >= 1000u) { t_diag = now; ui.d_rows = 1; }
+    }
+#endif
     {   /* the LCD strip again when what it shows changes (the alternation, a parameter's time over) */
         static uint32_t last_m = ~0u;
         uint32_t m = lcd_mode(now);
@@ -15576,7 +15761,12 @@ UI_SMALL void app_frame(void)
             home_t = now;
             prof_shown = 0;
         } else
+#if FM1_BOARD_SMK37
+            prof_shown = (uint8_t)(now - home_t >= 400u && !elite_patch_down);   /* (PATCH
+                                          * held is the part switch's shift: no profile line) */
+#else
             prof_shown = (uint8_t)(now - home_t >= 400u);
+#endif
     }
 #if HYB_HEALTH_LOG
     hl_tick(now);                        /* (the debug log's health lines) */

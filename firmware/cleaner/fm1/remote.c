@@ -29,6 +29,14 @@
  *                 write waits (SAVE PENDING). A write is the page's explicit import (its user's click), as SAVE
  *   STAT: part, state (1 edited, 2 a SysEx single, 4 part B can be edited), patch_h patch_l, its tag "A012" (4)
  *   PACK(n bytes): their low 7 bits, then their high bits, 7 a byte (bit i of byte j: byte 7 j + i's bit 7) */
+#if FM1_BOARD_SMK37
+/* Elite capability (hello flag 16):
+ * 0A asks for state, 0B slot hi lo sets a knob's code (0 = default),
+ * 0C asks for the catalog. 4E is state (also sent as a notification),
+ * 4F is slot status followed by state, 50 is a seven-bit bitmap of patch
+ * bytes the knobs can use. State: pad (0 none), storage status, eight
+ * 14-bit knob codes, each transmitted high seven bits first. */
+#endif
 #define RE_VER 1u
 #define RE_ALIVE_MS 5000u                /* an editor's frame this recent: it is there */
 #define RE_SCAN_MS 40u                   /* the buffer looked at this often (while one is there) */
@@ -90,6 +98,53 @@ static UI_LATE void re_out(uint32_t n)   /* the frame of n bytes and its F7 out 
     re_fr[n] = 0xF7;
     plat_sysex_send(re_fr, n + 1u);
 }
+#if FM1_BOARD_SMK37
+static uint32_t re_elite_last;
+static uint8_t re_elite_active;
+
+static uint32_t re_elite_pad(void)
+{
+    const uint32_t pad = elite_active_pad();
+    return pad < FV_N ? pad + 1u : 0u;
+}
+
+static uint32_t re_elite_signature(void)
+{
+    return fnv((const uint8_t *)elite_knobs.code, sizeof elite_knobs.code) ^
+           (re_elite_pad() << 2) ^ elite_knobs_status;
+}
+
+static void re_elite_state(uint32_t cmd, uint32_t slot, uint32_t status)
+{
+    uint8_t *f = re_fr;
+    uint32_t m = re_hdr(f, cmd);
+    if (cmd == 0x4Fu) {
+        f[m++] = (uint8_t)slot;
+        f[m++] = (uint8_t)status;
+    }
+    f[m++] = (uint8_t)re_elite_pad();
+    f[m++] = elite_knobs_status;
+    for (uint32_t k = 0; k < EL_KNOB_COUNT; ++k) {
+        f[m++] = (uint8_t)(elite_knobs.code[k] >> 7);
+        f[m++] = (uint8_t)(elite_knobs.code[k] & 127u);
+    }
+    re_elite_last = re_elite_signature();
+    re_out(m);
+}
+
+static void re_elite_catalog(void)
+{
+    uint8_t *f = re_fr;
+    const uint32_t m = re_hdr(f, 0x50u), n = (SH_LEN + 6u) / 7u;
+    for (uint32_t i = 0; i < n; ++i) f[m + i] = 0;
+    const uint32_t choices = elite_knob_choices();
+    for (uint32_t i = 1; i < choices; ++i) {
+        const uint32_t by = elite_knob_choice(i) - 1u;
+        f[m + by / 7u] |= (uint8_t)(1u << (by % 7u));
+    }
+    re_out(m + n);
+}
+#endif
 static UI_LATE void re_say(uint32_t cmd)   /* cmd STAT */
 {
     re_out(re_hdr(re_fr, cmd) + re_stat(re_fr + 5));
@@ -201,11 +256,17 @@ static UI_LATE void re_cmd(const uint8_t *a, uint32_t n)   /* a: cmd .. (after 7
 #ifdef HYB_SHIMMER
             (SHX_LIVE ? 2u : 0u) |       /* (1.04: none with Bluetooth on in the Bluetooth two-part build) */
 #endif
+#if FM1_BOARD_SMK37
+            16u |
+#endif
             (HYB_REMOTE_LV ? 4u : 0u));
         f[k++] = (uint8_t)(SH_LEN >> 7); f[k++] = (uint8_t)(SH_LEN & 0x7Fu);
         re_out(k + re_stat(f + k));
         if (!was) {                      /* (a new editor: nothing to tell until it asks for the dump; a keepalive's
                                           * hello leaves what is not yet told to be told) */
+#if FM1_BOARD_SMK37
+            re_elite_active = 0;
+#endif
             for (k = 0; k < RE_NCH; k++) re.h[k] = re_hash(k);
             re.st = fnv(f + 9, 8u);
         }
@@ -234,6 +295,15 @@ static UI_LATE void re_cmd(const uint8_t *a, uint32_t n)   /* a: cmd .. (after 7
     if (c == 0x06u) { undo_step(); re_say(0x46); return; }
 #ifdef HYB_MULTI
     if (c >= 0x07u && c <= 0x09u) { re_sets(a, n); return; }
+#endif
+#if FM1_BOARD_SMK37
+    if (c == 0x0Au && n == 1u) {
+        re_elite_active = 1;
+        re_elite_state(0x4Eu, 0, 0);
+    } else if (c == 0x0Bu && n == 4u) {
+        const uint16_t code = (uint16_t)((uint32_t)a[2] << 7 | a[3]);
+        re_elite_state(0x4Fu, a[1] & 127u, (uint32_t)elite_knob_set(a[1], code));
+    } else if (c == 0x0Cu && n == 1u) re_elite_catalog();
 #endif
 }
 #if HYB_REMOTE_LV
@@ -305,6 +375,14 @@ static UI_LATE void re_tick(uint32_t now)   /* app_frame: what changed told, an 
     lh = re_lv(lv);
     if (HYB_REMOTE_LV && lh != re.lv && (bu.on || plat_midi_out_room(TO_USB) < RE_ROOM))
         lh = re.lv;                      /* (the activity waits: an upload, a queue that is not read) */
+#if FM1_BOARD_SMK37
+    if (re_elite_active && !bu.on && plat_midi_out_room(TO_USB) >= RE_ROOM &&
+        re_elite_signature() != re_elite_last) {
+        lcd_sync();
+        re_elite_state(0x4Eu, 0, 0);
+        return;
+    }
+#endif
     if (!n && !re_cc && fnv(st, 8u) == re.st && lh == re.lv) return;   /* (nothing new: the canvas left alone) */
     lcd_sync();                          /* (the canvas is the frame) */
     if (n > 2u) { re_dump(); re_cc = 0; return; }   /* (a patch, a part, an undo of a patch: the whole buffer) */

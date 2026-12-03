@@ -1,8 +1,10 @@
 # InfeKt for SMK-37 Elite
 
-**Version 1.0.0** brings J0KERPACK's InfeKt-FM1 synthesizer to the M-VAVE SMK-37 Elite. Fenderberg maintains this port and releases it with J0KERPACK's permission.
+**Version 1.0.4** brings J0KERPACK's InfeKt-FM1 synthesizer to the M-VAVE SMK-37 Elite. Fenderberg maintains this port and releases it with J0KERPACK's permission.
 
 Play Virus-compatible patches on two parts in Single, Layer, Split or Channels mode. Save both patches and their performance settings to any of the 16 pads. Banks A, C and D hold 384 writable patches, with a further 128 read-only sounds in bank B.
+
+Use the pads to navigate GLO, edit directly with all eight knobs, or assign new PATCH/HOME controls from MATRIX or the USB Patch Editor. Hold PATCH and tap OCT− or OCT+ to select part A or B from a patch editing page.
 
 - [Website and installation guide](https://fenderberg.github.io/infekt-elite/#install)
 - [Elite manual](https://fenderberg.github.io/infekt-elite/#guide)

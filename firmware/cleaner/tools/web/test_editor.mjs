@@ -56,6 +56,8 @@ class FakeFM1 {
     this.buf[0].set([..."ACID WARS "].map((c) => c.charCodeAt(0)), 240);
     this.tags = new Map([[0, "A001"], [1, "A002"], [768, "INIT"]]);
     this.sets = new Array(16).fill(null); this.running = false; this.setWrites = 0;
+    this.eliteKnobs = false; this.pad = 0; this.knobSave = 0;
+    this.knobCodes = new Array(8).fill(0);
   }
   get b() { return this.buf[this.part]; }
   tx(bytes) { this.out.push({ t: Date.now(), m: bytes }); setTimeout(() => this.input.onmidimessage && this.input.onmidimessage({ data: Uint8Array.from(bytes) }), 1); }
@@ -65,6 +67,7 @@ class FakeFM1 {
   }
   H(cmd, ...a) { return [0xF0, 0x7D, 0x52, 0x45, cmd, ...a, 0xF7]; }
   dump() { this.tx(this.H(0x42, ...this.stat(), LEN >> 7, LEN & 127, ...RE.pack(this.b))); }
+  knobState() { return [this.pad, this.knobSave, ...this.knobCodes.flatMap((code) => [code >> 7, code & 127])]; }
   rx(m) {
     this.sent.push({ t: Date.now(), m });
     if (m[0] !== 0xF0) { if ((m[0] & 0xF0) === 0xB0 && this.ccEcho) this.ccEcho(m); return; }
@@ -84,7 +87,8 @@ class FakeFM1 {
     if (!r) return;
     const a = r.a;
     this.alive = Date.now();
-    if (r.cmd === 1) this.tx(this.H(0x41, 1, (this.multi ? 9 : 0) | (this.shim ? 2 : 0), LEN >> 7, LEN & 127, ...this.stat()));
+    if (r.cmd === 1) this.tx(this.H(0x41, 1, (this.multi ? 9 : 0) | (this.shim ? 2 : 0) | (this.eliteKnobs ? 16 : 0),
+                                  LEN >> 7, LEN & 127, ...this.stat()));
     else if (r.cmd >= 7 && r.cmd <= 9 && this.multi) {   // (1.18C27) the launcher's sets (remote.c re_sets)
       const k = a[0], rec = this.sets[k];
       if (r.cmd === 7) {
@@ -101,7 +105,18 @@ class FakeFM1 {
       } else if (!st) this.sets[k] = null;
       this.tx(this.H(r.cmd === 8 ? 0x4C : 0x4D, k, st));
     }
-    else if (r.cmd === 2) this.dump();
+    else if (r.cmd === RE.ELITE_CATALOG && this.eliteKnobs) {
+      const catalog = new Array(Math.ceil(LEN / 7)).fill(0);
+      for (const b of [40, 42, 264]) catalog[Math.floor(b / 7)] |= 1 << (b % 7);
+      this.tx(this.H(RE.R_ELITE_CATALOG, ...catalog));
+    } else if (r.cmd === RE.ELITE_STATE && this.eliteKnobs) {
+      this.tx(this.H(RE.N_ELITE_STATE, ...this.knobState()));
+    } else if (r.cmd === RE.ELITE_SET && this.eliteKnobs) {
+      const [k, hi, lo] = a, code = (hi << 7) | lo;
+      const status = k >= 8 || ![0, 41, 43, 265].includes(code) ? 1 : 0;
+      if (!status) { this.knobCodes[k] = code; this.knobSave = 1; }
+      this.tx(this.H(RE.R_ELITE_SET, k, status, ...this.knobState()));
+    } else if (r.cmd === 2) this.dump();
     else if (r.cmd === 4) this.alive = 0;
     else if (r.cmd === 3) {
       let s = 0;
@@ -170,6 +185,36 @@ if (elite) {
   check("Elite editor leaves the FM-1 bank and wave protocols idle",
       dev.sent.some(({ m }) => m[1] === 0x7d && m[2] === 0x52 && m[4] === 2) &&
       !dev.sent.some(({ m }) => m[1] === 0x7d && m[2] !== 0x52));
+  check("Older Elite firmware can still edit patches without any knob messages",
+      $("e-elite-grid").hidden && /1\.0\.3/.test($("e-elite-status").textContent) && !dev.frames(RE.ELITE_CATALOG).length);
+  $("e-connect").click();
+  await sleep(60);
+  dev.identity = "SMK-37 Elite_49010003";
+  dev.eliteKnobs = true; dev.pad = 3;
+  dev.knobCodes[0] = 41; dev.knobCodes[7] = 265;
+  $("e-connect").click();
+  const knobs = [...d.querySelectorAll("#e-elite-grid select")];
+  check("Elite reads the device's exact catalog and all eight assignments",
+    await until(() => E.live && !$("e-elite-grid").hidden, 2500) &&
+    knobs.length === 8 && knobs[0].value === "41" && knobs[7].value === "265" &&
+    [...knobs[0].options].map((o) => o.value).join() === "0,41,43,265");
+  check("active pad is visible in the editor", /3/.test($("e-elite-pad").textContent));
+  knobs[1].value = "43";
+  knobs[1].dispatchEvent(new w.Event("change", { bubbles: true }));
+  check("writes one knob and shows pending storage from the Elite",
+    await until(() => dev.knobCodes[1] === 43 && !knobs[1].disabled && /idle/.test($("e-elite-status").textContent), 1000));
+  knobs[1].value = "0";
+  knobs[1].dispatchEvent(new w.Event("change", { bubbles: true }));
+  check("Default clears the Elite override over USB", await until(() => dev.knobCodes[1] === 0 && !knobs[1].disabled, 1000));
+  dev.pad = 0; dev.knobCodes[7] = 43; dev.knobSave = 2;
+  dev.tx(dev.H(RE.N_ELITE_STATE, ...dev.knobState()));
+  check("panel changes, empty pad and a storage failure are reflected without reloading",
+    await until(() => knobs[7].value === "43" && /No active pad/.test($("e-elite-pad").textContent) &&
+                !$("e-elite-retry").hidden, 1000));
+  $("e-elite-retry").click();
+  check("Retry asks the Elite to save the current assignments again",
+    await until(() => dev.knobSave === 1 && $("e-elite-retry").hidden, 1000));
+  check("Elite knob messages share the serialized editor queue", dev.dropped === 0);
   d.defaultView.close();
   process.exit(bad ? 1 : 0);
 }

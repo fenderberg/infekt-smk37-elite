@@ -354,6 +354,12 @@
   #e-status { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #e-status.err { color: var(--bad); }
   .edmain { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+  .elite-knob-panel { margin: 0 0 8px; padding: 8px 12px; }
+  .elite-knob-panel summary { cursor: pointer; font-weight: 650; }
+  .elite-knob-panel summary output { margin-inline-start: .7em; color: var(--dim); font-weight: 400; }
+  .elite-knob-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-block: 8px; }
+  .elite-knob-grid label { display: grid; grid-template-columns: 2em minmax(0, 1fr); gap: 4px; align-items: center; }
+  .elite-knob-grid select { min-width: 0; width: 100%; }
   .edgrid { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); min-height: 0; }
   @media (min-width: 821px) { .edgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (min-width: 1100px) {             /* (the rows: at least their content, else an equal share of the window) */
@@ -1011,6 +1017,12 @@
       <span class="usbonly" id="e-usb" data-t="e_usb"></span>
     </div>
   </div>
+  <details class="panel elite-knob-panel" id="e-elite-knobs" hidden>
+    <summary><span data-t="e_ek_title"></span><output id="e-elite-pad" aria-live="polite"></output></summary>
+    <div id="e-elite-grid" class="elite-knob-grid"></div>
+    <p id="e-elite-status" class="status" role="status"></p>
+    <button id="e-elite-retry" class="plain small" type="button" data-t="e_ek_retry" hidden></button>
+  </details>
   <div id="e-body" class="ed-off">
     <div class="edmain" id="e-main">
       <div id="e-sections" class="edgrid"></div>
@@ -2552,6 +2564,11 @@ const TEXT = {
     // ---- the editor
     e_conn: "Editor verbinden", e_disc: "Editor trennen", e_reload: "Neu laden", e_undo: "UNDO", e_part: "Part", e_name: "Name", e_usb: "nur USB", e_usbt: "Nur USB: Bluetooth-MIDI und TRS ohne SysEx.",
     e_none: "Nicht verbunden", e_wait: "Verbinde …", e_live: "Live", e_ok: "",
+    e_ek_title: "PATCH-Regler K1–K8", e_ek_default: "Standard", e_ek_pad: "Aktives Pad {n}", e_ek_nopad: "Kein aktives Pad",
+    e_ek_connect: "Verbinde die Elite, um ihre Regler zuzuweisen.", e_ek_upgrade: "Benötigt Elite-Firmware 1.0.3 oder neuer.",
+    e_ek_scope: "Für PATCH/HOME. Die Zuweisungen bleiben auf der Elite gespeichert.",
+    e_ek_pending: "Wird gespeichert, sobald die Elite im Leerlauf ist.", e_ek_error: "Zuweisung konnte nicht übertragen werden.",
+    e_ek_store: "Speichern auf der Elite fehlgeschlagen.", e_ek_retry: "Erneut speichern", e_ek_parameter: "Parameter {n}",
     e_noanswer: "Keine Antwort: InfeKt-FM1 ab 0.98 über USB nötig.", e_nodev: "Kein FM-1 gefunden: per USB anschließen, dann verbinden.",
     e_update: "Das FM-1 ist im Update-Modus.", e_lost: "Verbindung verloren.", e_busy: "Die Installation läuft.",
     e_edited: "BEARBEITET", e_saved: "GESPEICHERT", e_sysex: "SYSEX", e_partb: "Part B: am FM-1 erst GLO > MULTI einschalten.",
@@ -2824,6 +2841,11 @@ const TEXT = {
     guide_pdf: "PDF: InfeKt-FM1_Quickstart_EN.pdf in the installer folder.", guide_none: "No guide in this page (make_page.py embeds it).",
     e_conn: "Connect editor", e_disc: "Disconnect editor", e_reload: "Reload", e_undo: "UNDO", e_part: "Part", e_name: "Name", e_usb: "USB only", e_usbt: "USB only: Bluetooth MIDI and TRS carry no SysEx.",
     e_none: "Not connected", e_wait: "Connecting …", e_live: "Live", e_ok: "",
+    e_ek_title: "PATCH knobs K1–K8", e_ek_default: "Default", e_ek_pad: "Active pad {n}", e_ek_nopad: "No active pad",
+    e_ek_connect: "Connect the Elite to assign its knobs.", e_ek_upgrade: "Requires Elite firmware 1.0.3 or later.",
+    e_ek_scope: "These assignments apply on PATCH/HOME and are saved on the Elite.",
+    e_ek_pending: "Saving when the Elite is idle.", e_ek_error: "Could not transfer the knob assignment.",
+    e_ek_store: "The Elite could not save the assignments.", e_ek_retry: "Retry save", e_ek_parameter: "Parameter {n}",
     e_noanswer: "No answer: InfeKt-FM1 0.98 or later over USB needed.", e_nodev: "No FM-1 found: connect it over USB, then connect.",
     e_update: "The FM-1 is in update mode.", e_lost: "Connection lost.", e_busy: "The installation is running.",
     e_edited: "EDITED", e_saved: "SAVED", e_sysex: "SYSEX", e_partb: "Part B: switch on GLO > MULTI on the FM-1 first.",
@@ -5700,7 +5722,9 @@ const RE = (() => {
   const stat = (a, off) => ({ part: a[off], flags: a[off + 1], patch: (a[off + 2] << 7) | a[off + 3],
                               tag: String.fromCharCode(...a.slice(off + 4, off + 8)) });
   return { HELLO: 1, DUMP: 2, SET: 3, BYE: 4, PART: 5, UNDO: 6, R_HELLO: 0x41, R_DUMP: 0x42, R_SET: 0x43, R_PART: 0x45,
-           R_UNDO: 0x46, N_STAT: 0x48, N_CHUNK: 0x49, N_CC: 0x4A, N_LV: 0x4B, CH: 32, SETN: 16, msg, parse, unpack, pack, stat };
+           R_UNDO: 0x46, N_STAT: 0x48, N_CHUNK: 0x49, N_CC: 0x4A, N_LV: 0x4B,
+           ELITE_STATE: 0x0A, ELITE_SET: 0x0B, ELITE_CATALOG: 0x0C, N_ELITE_STATE: 0x4E, R_ELITE_SET: 0x4F, R_ELITE_CATALOG: 0x50,
+           CH: 32, SETN: 16, msg, parse, unpack, pack, stat };
 })();
 
 const ed = (() => {
@@ -5719,6 +5743,13 @@ const ed = (() => {
   const pending = new Map();
   let q = [], fly = null, seq = 0, lastSet = 0, timer = 0, keep = 0, misses = 0;
   const stats = { frames: 0, sets: 0, bytes: 0 };
+  const elitePanel = $("e-elite-knobs"), eliteGrid = $("e-elite-grid");
+  const eliteSelects = [], eliteNames = new Map();
+  let eliteSupported = false, eliteOptions = null, eliteState = null, eliteWriting = false, eliteError = false;
+  if (ELITE_MODE && D) for (const row of D.rows) for (const p of row.p) {
+    const b = p.b + (p.k.startsWith("SX") ? 256 : 0);
+    if (!eliteNames.has(b)) eliteNames.set(b, p.n);
+  }
 
   const E = D ? D.enums : {};
   const en = (e) => E[e] || [];
@@ -6194,7 +6225,11 @@ const ed = (() => {
     document.documentElement.style.setProperty("--edtop", Math.round(top) + "px");
   }
   window.addEventListener("resize", fit);
-  if (typeof ResizeObserver === "function") new ResizeObserver(fit).observe(document.querySelector(".edhead"));
+  if (typeof ResizeObserver === "function") {
+    const size = new ResizeObserver(fit);
+    size.observe(document.querySelector(".edhead"));
+    if (ELITE_MODE) size.observe(elitePanel);
+  }
   relang.push(fit);
 
   // ---- the titles: USB only; the matrix's lights ----
@@ -6221,6 +6256,73 @@ const ed = (() => {
     $("e-pa").disabled = !live;
     $("panel-editor").classList.toggle("partb", !!(live && multi && stat.part));
   }
+  function eliteRender() {
+    if (!ELITE_MODE) return;
+    elitePanel.hidden = false;
+    const ready = live && eliteOptions && eliteState;
+    eliteGrid.hidden = !ready;
+    $("e-elite-retry").hidden = !ready || eliteState.save !== 2;
+    $("e-elite-retry").disabled = eliteWriting;
+    $("e-elite-pad").textContent = live && eliteState ?
+      eliteState.pad ? t("e_ek_pad", { n: eliteState.pad }) : t("e_ek_nopad") : "";
+    $("e-elite-status").textContent = t(!live ? "e_ek_connect" : !eliteSupported ? "e_ek_upgrade" :
+      eliteError ? "e_ek_error" : eliteState?.save === 2 ? "e_ek_store" :
+      eliteWriting || !eliteState || eliteState.save === 1 ? "e_ek_pending" : "e_ek_scope");
+    for (let k = 0; k < eliteSelects.length; k++) {
+      const select = eliteSelects[k];
+      select.disabled = !ready || eliteWriting;
+      if (ready) select.value = String(eliteState.codes[k]);
+    }
+  }
+  function eliteBuildOptions() {
+    if (!eliteOptions) return;
+    for (const select of eliteSelects) {
+      select.replaceChildren(new Option(t("e_ek_default"), "0"));
+      for (const b of eliteOptions) select.add(new Option(eliteNames.get(b) || t("e_ek_parameter", { n: b }), String(b + 1)));
+    }
+    eliteRender();
+  }
+  function eliteTake(a, off = 0) {
+    if (!eliteSupported || a.length !== off + 18 || a[off] > 16 || a[off + 1] > 2) return;
+    eliteState = { pad: a[off], save: a[off + 1],
+      codes: Array.from({ length: 8 }, (_, k) => (a[off + 2 + 2 * k] << 7) | a[off + 3 + 2 * k]) };
+    eliteRender();
+  }
+  async function eliteWrite(k, code) {
+    if (!live || !eliteState || eliteWriting) return;
+    const link = self.link;
+    eliteWriting = true; eliteError = false;
+    eliteRender();
+    const r = await ask(RE.msg(RE.ELITE_SET, k, code >> 7, code & 127),
+      (x) => x.cmd === RE.R_ELITE_SET && x.a[0] === k);
+    if (self.link !== link) return;
+    eliteWriting = false;
+    eliteError = !r || r.a[1] !== 0 || r.a.length !== 20;
+    if (eliteError) await ask(RE.msg(RE.ELITE_STATE), (x) => x.cmd === RE.N_ELITE_STATE);
+    eliteRender();
+  }
+  if (ELITE_MODE) $("e-elite-retry").addEventListener("click", () => eliteWrite(0, eliteState.codes[0]));
+  if (ELITE_MODE) for (let k = 0; k < 8; k++) {
+    const label = el("label"), name = el("span"), select = el("select");
+    name.textContent = "K" + (k + 1);
+    select.disabled = true;
+    select.addEventListener("change", () => eliteWrite(k, Number(select.value)));
+    label.append(name, select); eliteGrid.append(label); eliteSelects.push(select);
+  }
+  async function eliteLoad() {
+    const link = self.link;
+    const format = await ask(RE.msg(RE.ELITE_CATALOG), (r) => r.cmd === RE.R_ELITE_CATALOG);
+    if (self.link !== link) return;
+    if (format && format.a.length === Math.ceil(LEN / 7)) {
+      eliteOptions = Array.from({ length: LEN }, (_, b) => b).filter((b) => format.a[Math.floor(b / 7)] & (1 << (b % 7)));
+      eliteBuildOptions();
+      const state = await ask(RE.msg(RE.ELITE_STATE), (r) => r.cmd === RE.N_ELITE_STATE && r.a.length === 18);
+      if (self.link !== link) return;
+      if (!state) eliteError = true;
+    } else eliteError = true;
+    eliteRender();
+  }
+
   function refresh() {
     $("e-connect").textContent = t(self.link ? "e_disc" : "e_conn");
     $("e-connect").disabled = DEV.writing;
@@ -6228,9 +6330,10 @@ const ed = (() => {
     $("e-name").disabled = !live;
     $("e-body").classList.toggle("ed-off", !live);
     paintLcd();
+    eliteRender();
     if (self.onRefresh) self.onRefresh();
   }
-  relang.push(() => { if (D) paintAll(); refresh(); });
+  relang.push(() => { if (D) paintAll(); eliteBuildOptions(); refresh(); });
 
   // ---- editing: the newest value of each byte, sent at most every SET_GAP ms, one frame on its way at a time ----
   function set(c, v) {
@@ -6326,6 +6429,7 @@ const ed = (() => {
     if (r.cmd === RE.R_HELLO && a.length >= 12) {
       multi = !!(a[1] & 1);
       sets = !!(a[1] & 8);               // (1.18C27: the launcher's sets, remote.c 07 .. 09)
+      eliteSupported = ELITE_MODE && !!(a[1] & 16);
       const sh = !!(a[1] & 2);
       if (sh !== shim) { shim = sh; build(); }
       onStat(RE.stat(a, 4));
@@ -6345,6 +6449,10 @@ const ed = (() => {
       mxRows.forEach((m, i) => { m.lv = a[1 + i] || 0; });
       self.lvFrames = (self.lvFrames || 0) + 1;
       lvKick();
+    } else if (r.cmd === RE.N_ELITE_STATE) {
+      eliteTake(a);
+    } else if (r.cmd === RE.R_ELITE_SET) {
+      eliteTake(a, 2);
     } else if (r.cmd === RE.N_CC) {
       const parts = [];
       for (let k = 1; k + 1 < a.length; k += 2) {
@@ -6382,6 +6490,7 @@ const ed = (() => {
     keep = setInterval(() => { if (self.link && !q.length) ask(RE.msg(RE.HELLO), (r) => r.cmd === RE.R_HELLO); }, KEEP_MS);
     st.say(null);
     refresh(); paintAll();
+    if (eliteSupported) await eliteLoad();
     return true;
   }
   function close(bye = false) {
@@ -6391,6 +6500,7 @@ const ed = (() => {
       self.link.off();
     }
     self.link = null; live = false;
+    eliteSupported = false; eliteOptions = null; eliteState = null; eliteWriting = false; eliteError = false;
     mxRows.forEach((m) => { m.lv = 0; }); lvKick();
     if (fly) { clearTimeout(fly.t); const x = fly; fly = null; x.res(null); }
     for (const x of q.splice(0)) x.res(null);

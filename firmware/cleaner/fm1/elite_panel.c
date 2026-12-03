@@ -295,9 +295,282 @@ static void elite_hold_mode(int change)
     }
 }
 
+static const char *const elite_knob_names[EL_KNOB_COUNT] = {"K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"};
+static const uint8_t elite_default_code[EL_KNOB_COUNT] = {40, 42, 59, 63, 33, 67, 105, 128 + 80};
+static const char *const elite_default_name[EL_KNOB_COUNT] = {
+    "CUTOFF", "RESONANCE", "AMP ATTACK", "AMP RELEASE", "OSC BALANCE", "LFO 1 RATE", "CHORUS MIX", "LFO 1 AMOUNT"
+};
+
+static const u_param_t *elite_knob_param(uint16_t code)
+{
+    if (!code || code > SH_LEN) return 0;
+    const uint32_t byte = code - 1u;
+    return byte < 256u ? pm_code(byte) : param_of(byte);
+}
+
+static uint32_t elite_knob_choices(void)
+{
+    pl_build();
+    return 1u + pl_n + (SH_LEN - 256u);
+}
+
+static uint16_t elite_knob_choice(uint32_t i)
+{
+    if (!i) return 0;
+    return (uint16_t)(i <= pl_n ? pl_p(i - 1u)->byte + 1u : 256u + i - pl_n);
+}
+
+static int elite_knob_set(uint32_t slot, uint16_t code)
+{
+    if (slot >= EL_KNOB_COUNT || (code && !elite_knob_param(code))) return 1;
+    if (elite_knobs.code[slot] != code || elite_knobs_status == EL_KNOBS_FAILED) {
+        elite_knobs.code[slot] = code;
+        elite_knobs_status = EL_KNOBS_PENDING;
+    }
+    ui.d_rows = ui.d_lcd = 1;
+    return 0;
+}
+
+static void elite_knob_open(void)
+{
+    ui.view = V_ELITE_ASSIGN;
+    ui.pcur = ui.pch = 0;
+    ui.msg_until = 0;
+    view_reset();
+}
+
+static void elite_knob_back(void)
+{
+    ui.msg_until = 0;
+    if (ui.pch) {
+        ui.pch = 0;
+        view_reset();
+    } else {
+        glist_go(0);
+    }
+}
+
+static void elite_knob_select(int32_t delta)
+{
+    if (ui.pch)
+        ui.psel = (uint16_t)clamp((int32_t)ui.psel + delta, 0, (int32_t)elite_knob_choices() - 1);
+    else
+        ui.pcur = (uint8_t)clamp((int32_t)ui.pcur + delta, 0, EL_KNOB_COUNT);
+    ui.msg_until = 0;
+    ui.d_rows = ui.d_lcd = 1;
+}
+
+static void elite_knob_rec(void)
+{
+    if (ui.pcur >= EL_KNOB_COUNT) { elite_knob_back(); return; }
+    if (!ui.pch) {
+        const uint32_t n = elite_knob_choices();
+        const uint16_t code = elite_knobs.code[ui.pcur];
+        ui.pch = 1;
+        ui.psel = 0;
+        for (uint32_t i = 1; i < n; ++i)
+            if (elite_knob_choice(i) == code) { ui.psel = (uint16_t)i; break; }
+        ui.msg_until = 0;
+    } else {
+        const uint16_t code = elite_knob_choice(ui.psel);
+        const u_param_t *p = elite_knob_param(code);
+        char name[24] = "";
+        elite_knob_set(ui.pcur, p ? code : 0);
+        ui.pch = 0;
+        if (p) p_name(p, name);
+        else text_cat(name, "DEFAULT");
+        app_say(elite_knob_names[ui.pcur], name);
+    }
+    ui.d_rows = ui.d_lcd = 1;
+}
+
+static void elite_knob_list_item(uint32_t i, char *line, char *pre, uint32_t *flags)
+{
+    (void)pre;
+    (void)flags;
+    if (i >= EL_KNOB_COUNT) { text_cat(line, "BACK"); return; }
+    const u_param_t *p = elite_knob_param(elite_knobs.code[i]);
+    text_cat(line, elite_knob_names[i]);
+    text_cat(line, "  ");
+    if (p) p_name(p, line);
+    else text_cat(line, elite_default_name[i]);
+}
+
+static void elite_knob_choice_item(uint32_t i, char *line, char *pre, uint32_t *flags)
+{
+    (void)pre;
+    (void)flags;
+    if (!i) {
+        text_cat(line, "DEFAULT\t");
+        text_cat(line, elite_default_name[ui.pcur]);
+    } else {
+        const u_param_t *p = i <= pl_n ? pl_p(i - 1u) : param_of(255u + i - pl_n);
+        if (p) p_name(p, line);
+    }
+}
+
+static void elite_knob_flush(void)
+{
+    if (elite_knobs_status != EL_KNOBS_PENDING || sp_runs() || plat_ms() - st_busy_t < STORE_IDLE_MS) return;
+    if (store_write(OBJ_LSET, EL_KNOB_OFF, &elite_knobs, sizeof elite_knobs)) {
+        elite_knobs_status = EL_KNOBS_FAILED;
+        app_say("KNOB ASSIGN", "SAVE FAILED");
+    } else elite_knobs_status = EL_KNOBS_SAVED;
+}
+
+static void elite_home_knob(uint32_t k, int32_t delta, int patch_page)
+{
+    const u_param_t *p = patch_page ? elite_knob_param(elite_knobs.code[k]) : 0;
+    if (p) {
+        param_turn(p, k, delta, -1);
+        return;
+    }
+    const uint32_t by = elite_default_code[k];
+    const uint32_t value = (uint32_t)clamp((int)shadow[by] + knob_steps(k, delta), 0, 127);
+    if (value != shadow[by]) edit_set(by, value, plat_ms());
+    if (k == 7u) {
+        char amount[8];
+        put_sint(amount, (int32_t)value - 64, 1);
+        app_say(elite_default_name[k], amount);
+    } else elite_value(elite_default_name[k], value);
+}
+
+static uint32_t elite_active_pad(void)
+{
+    if (sx_edit >= EL_PAD_BASE) {
+        const uint32_t p = sx_edit - EL_PAD_BASE;
+        return p < FV_N && (elite_saved_pads & (1u << p)) &&
+            (!(elite_multi_pads & (1u << p)) || sx_o == sx_edit) ? p : FV_N;
+    }
+    for (uint32_t p = 0; p < fv.n; ++p)
+        if (!(elite_saved_pads & (1u << p)) && fv.p[p] == set.patch && patch_filled(set.patch)) return p;
+    return FV_N;
+}
+
+typedef struct {
+    const char *title;
+    int16_t row[2];                     /* K1–K4 and K5–K8; -1 is an empty row */
+} elite_edit_page;
+
+static uint32_t elite_edit_count(uint32_t menu)
+{
+    switch (menu) {
+    case M_ARP: return 1;
+    case M_ENV: return 2;
+    case M_LFO: return 5;
+    case M_FX: return 6u + (U_NSHG != 0u ? 2u : 0u);
+    default:    return 0;
+    }
+}
+
+static elite_edit_page elite_fx_page(uint32_t page)
+{
+    const int32_t first = (int32_t)group_r0(menu_g0(M_FX));
+    /* FX starts with three delay/reverb rows, followed by phaser, chorus,
+     * distortion, EQ, input and output in U_GRP order. */
+    switch (page) {
+    case 0: return (elite_edit_page){"DELAY / REVERB", {2, fx_class(shadow) == 2u ? 1 : first + 1}};
+    case 1: return (elite_edit_page){"FX CLOCK / LEVEL", {first, ROW_LEVEL}};
+    case 2: return (elite_edit_page){"PHASER", {first + 3, first + 4}};
+    case 3: return (elite_edit_page){"CHORUS", {first + 5, first + 6}};
+    case 4: return (elite_edit_page){"DIST / INPUT", {first + 7, first + 10}};
+    case 5: return (elite_edit_page){"EQ", {first + 8, first + 9}};
+#ifdef HYB_SHIMMER
+    case 6: return (elite_edit_page){"SHIMMER", {ROW_SHIM, first + 12}};
+    case 7: return (elite_edit_page){"SHIMMER GLIDE", {first + 13, -1}};
+#endif
+    default: return (elite_edit_page){"FX", {-1, -1}};
+    }
+}
+
+static elite_edit_page elite_edit_current(void)
+{
+    switch (ui.menu) {
+    case M_ARP:
+        return (elite_edit_page){"ARP", {ROW_GROOVE - 1u, ROW_GROOVE}};
+    case M_ENV: {
+        const int32_t env = (int32_t)menu_b0(M_ENV);
+        const int32_t slopes = (int32_t)group_r0(menu_g0(M_ENV));
+        const int32_t velocity = (int32_t)group_r0(menu_g0(M_SEL1) + 4u);
+        if (ui.pos) return (elite_edit_page){"ENV SLOPES / VEL", {slopes, velocity}};
+        return (elite_edit_page){"FILTER / AMP ENV", {env + 1, env}};
+    }
+    case M_LFO: {
+        static const char *const titles[] = {"LFO 1", "LFO 1 ROUTES", "LFO 2", "LFO 2 ROUTES", "LFO 3"};
+        const uint32_t lfo = ui.pos / 2u;
+        const int32_t main = (int32_t)(menu_b0(M_LFO) + lfo);
+        const int32_t more = (int32_t)group_r0(menu_g0(M_LFO) + lfo);
+        if (ui.pos & 1u) return (elite_edit_page){titles[ui.pos], {more + 1, more + 2}};
+        return (elite_edit_page){titles[ui.pos], {main, more}};
+    }
+    default:
+        return elite_fx_page(ui.pos);
+    }
+}
+
+static void elite_edit_step(int direction)
+{
+    const int count = (int)elite_edit_count(ui.menu);
+    ui.pos = (uint8_t)((ui.pos + count + direction) % count);
+    overlay_off();
+    ui.msg_until = 0;
+    view_reset();
+}
+
+static int elite_edit_button(uint32_t menu)
+{
+    if (!elite_edit_count(menu)) return 0;
+    if (ui.view != V_ELITE || ui.menu != menu) {
+        ui.view = V_ELITE;
+        ui.menu = (uint8_t)menu;
+        ui.pos = 0;
+        ui.msg_until = 0;
+        view_reset();
+    } else if (menu == M_ARP) {
+        const uint32_t mode = shadow[ELITE_ARP_MODE] ? 0u : elite_arp_last[ed_part];
+        edit_set(ELITE_ARP_MODE, mode, plat_ms());
+        ui.d_rows = 1;
+        say_on("ARP", mode);
+    } else {
+        elite_edit_step(1);
+    }
+    return 1;
+}
+
+static int elite_edit_part_a(void)
+{
+    if (ui.menu != M_FX || !ed_part) return 0;
+    const elite_edit_page page = elite_edit_current();
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        if (page.row[slot] < 0) continue;
+        const u_row_t *row = &U_ROW[page.row[slot]];
+        for (uint32_t k = 0; k < 4; ++k)
+            if (row->p[k].label[0] && p_parta(&row->p[k])) return 1;
+    }
+    return 0;
+}
+
+static void elite_edit_knobs(void)
+{
+    plat_smk_raw_knobs(1);
+    for (uint32_t k = 0; k < 8; ++k) {
+        const int32_t delta = plat_smk_knob((int)k);
+        if (!delta) continue;
+        const int32_t row = elite_edit_current().row[k / 4u];
+        if (row < 0) continue;
+        const u_param_t *p = &U_ROW[row].p[k % 4u];
+        if (!p->label[0]) continue;
+        /* These pages can highlight either row; param_turn's column update
+         * only knows about the top row. */
+        param_turn(p, k, delta, -1);
+        if (ui.lastp == p && ui.edit_t) ui.last = (int8_t)k;
+    }
+}
+
 static void elite_panel(void)
 {
     const int home = (ui.view == V_QUICK && !ui.qpos && !fv.ed) || ui.view == V_PLAY;
+    const int patch_page = home && ui.view == V_QUICK;
     const int steps = ui.view == V_SEQ;
     uint32_t held;
     uint32_t hits = plat_smk_pad_hits(&held);
@@ -305,35 +578,28 @@ static void elite_panel(void)
     uint32_t buttons = plat_smk_buttons(), pressed = buttons & ~last_buttons;
     last_buttons = buttons;
     elite_wheels();
-    plat_smk_raw_knobs(home);
+    plat_smk_raw_knobs(home || ui.view == V_ELITE || ui.view == V_ELITE_GLO);
     elite_hold_mode(home && (pressed & (1u << SB_FADER_BANK)));
-    if (!home && (pressed & (1u << SB_FADER_BANK))) app_say("F1 VOL  F2 DECAY", "F3 SUST  F4 FX");
-    if (!home && (pressed & (1u << SB_KNOB_BANK))) app_say("K1-4 FILTER / ENV", "K8 LFO1 AMOUNT");
+    const int glo = ui.view == V_ELITE_GLO || elite_glo_nested();
+    if (!home && !glo && (pressed & (1u << SB_FADER_BANK))) app_say("F1 VOL  F2 DECAY", "F3 SUST  F4 FX");
+    if (!home && !glo && ui.view != V_ELITE && (pressed & (1u << SB_KNOB_BANK)))
+        app_say("K1-4 FILTER / ENV", "K8 LFO1 AMOUNT");
     int browse = !!(pressed & (1u << SB_RIGHT)) - !!(pressed & (1u << SB_LEFT));
     if (steps && browse) seq_blk(browse);
+    if (glo) elite_glo_pad_input(hits, browse);
+    if (ui.view == V_ELITE && browse && elite_edit_count(ui.menu) > 1u) elite_edit_step(browse);
+    if (browse && ui.view == V_ELITE_ASSIGN) elite_knob_select(browse);
+    if (browse && ui.view == V_GLIST && ui.menu == M_MTX) qa_select(browse);
     int scroll = elite_scroll(buttons, pressed, home);
     if (home) {
-        static const uint8_t codes[] = {40, 42, 59, 63, 33, 67, 105, 128 + 80};
-        static const char *const names[] = {"CUTOFF", "RESONANCE", "AMP ATTACK", "AMP RELEASE",
-                                            "OSC BALANCE", "LFO 1 RATE", "CHORUS MIX", "LFO 1 AMOUNT"};
-        for (uint32_t k = 0; k < sizeof codes; ++k) {
-            int delta = plat_smk_knob((int)k);
-            if (delta) {
-                const uint32_t by = codes[k];
-                const uint32_t v = (uint32_t)clamp((int)shadow[by] + knob_steps(k, delta), 0, 127);
-                if (v != shadow[by]) edit_set(by, v, plat_ms());
-                if (k == 7u) {
-                    char amount[8];
-                    put_sint(amount, (int32_t)v - 64, 1);
-                    app_say(names[k], amount);
-                } else elite_value(names[k], v);
-            }
+        for (uint32_t k = 0; k < EL_KNOB_COUNT; ++k) {
+            const int32_t delta = plat_smk_knob((int)k);
+            if (delta) elite_home_knob(k, delta, patch_page);
         }
         int switch_bank = !!(pressed & (1u << SB_KNOB_BANK));
         if (scroll || switch_bank) elite_browse(scroll, switch_bank);
     }
     elite_faders(home);
-    const int patch_page = home && ui.view == V_QUICK;
     elite_patch_pads(hits, held, patch_page);
     for (uint32_t pad = 0; pad < 16u; ++pad) {
         if (!(hits & (1u << pad))) continue;
@@ -346,17 +612,15 @@ static void elite_panel(void)
             sq_dirty(s);
         }
     }
+    const uint32_t active_pad = home ? elite_active_pad() : FV_N;
+    const int glow = ui.view == V_ELITE_GLO || elite_glo_nested();
     for (uint32_t pad = 0; pad < 16u; ++pad) {
-        uint32_t rgb = 0;
-        if (home && (elite_saved_pads & (1u << pad))) {
-            const int active = sx_edit == EL_PAD_BASE + pad &&
-                               (!(elite_multi_pads & (1u << pad)) || sx_o == sx_edit);
-            rgb = active ? 0x008040u : 0x000608u;
-        }
-        else if (home && pad < fv.n && patch_filled(fv.p[pad]))
-            rgb = sx_edit < EL_PAD_BASE && fv.p[pad] == set.patch ? 0x008040u : 0x000608u;
+        uint32_t rgb = pad == active_pad ? 0x008040u : 0;
+        if (home && !patch_page && !rgb && ((elite_saved_pads & (1u << pad)) || (pad < fv.n && patch_filled(fv.p[pad]))))
+            rgb = 0x000608u;
         if (steps && (sqp.st[sqv.blk[0] * SQ_N + pad].ev & SQ_ON))
             rgb = 0x604000u;
+        if (glow) rgb = elite_glo_pad_color(pad);
         plat_smk_pad_rgb((int)pad, rgb);
     }
 }

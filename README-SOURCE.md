@@ -54,7 +54,7 @@ host build.
 
 ## SMK-37 Elite port
 
-Fenderberg's Elite port v1.0.0 is based on InfeKt-FM1 1.19.8 by J0KERPACK. The
+Fenderberg's Elite port is based on InfeKt-FM1 1.19.8 by J0KERPACK. The
 [Elite website](https://fenderberg.github.io/infekt-elite/) has the controls, editor, patch manager and downloads.
 The build uses the same JieLi toolchain and AC79 SDK described above.
 

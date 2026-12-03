@@ -28,7 +28,7 @@
     <p class="tagline">A virtual analog synth for the M-VAVE SMK-37 Elite</p>
     <p>Layer two Virus-compatible patches or split them across the keyboard. Save complete sounds to the 16 pads for one-tap recall.</p>
     <p>SMK-37 Elite port by Fenderberg. Original <a href="https://github.com/j0kerpack/InfeKt-FM1">InfeKt-FM1 by J0KERPACK</a>, used with permission.</p>
-    <p class="elite-actions"><a class="btn" href="downloads/InfeKt-SMK37-Elite-1.0.0-usb.fwsc" download>Download v1.0.0</a>
+    <p class="elite-actions"><a class="btn" href="downloads/InfeKt-SMK37-Elite-1.0.4-usb.fwsc" download>Download v1.0.4</a>
        <a class="btn plain" href="app.html?device=elite#editor">Open Patch Editor</a>
        <a class="btn plain" href="app.html?device=elite#patches">Open Patch Manager</a></p>
   </section>
@@ -49,11 +49,20 @@
         <h3>Set up both parts</h3>
         <ol>
           <li>Press the <strong>Globe</strong> button for <strong>GLO</strong>. In <strong>MULTI</strong>, select Single, Layer, Split or Channels. Set the split note if needed. Set <strong>ALLOC</strong> to Fixed to reserve a voice share for each part, or Dynamic to share one pool.</li>
-          <li>Select Part A or B under <strong>EDIT</strong> in the MULTI menu. Browse to a patch and adjust it. Repeat for the other part.</li>
+          <li>Select Part A or B under <strong>EDIT</strong> in the MULTI menu. On a patch editing page, hold <strong>PATCH</strong> and tap <strong>OCT−</strong> for Part A or <strong>OCT+</strong> for Part B to switch parts and stay on that page. Browse to a patch and adjust it. Repeat for the other part.</li>
           <li>Return to HOME. With the sequencer stopped, hold a pad for about one second until <strong>SAVED TO PAD</strong> appears. Tap it later to recall the sound.</li>
         </ol>
       </div>
     </div>
+    <h3>Eight-knob editing in firmware 1.0.1</h3>
+    <p>Press <strong>ARP</strong>, <strong>NOTE REPEAT</strong> (LFO), <strong>CHORD</strong> (envelopes) or <strong>FX</strong> to open its controls. K1–K4 edit the top row and K5–K8 edit the bottom row. Use <strong>&lt;</strong> and <strong>&gt;</strong> to move between pages, wrapping at either end. Press NOTE REPEAT, CHORD or FX again to advance one page.</p>
+    <p>ARP fits on one page. Press <strong>ARP</strong> again while that page is open to turn the selected part’s arpeggiator off or restore its last active mode.</p>
+    <h3>Custom PATCH knobs in firmware 1.0.2</h3>
+    <p>From <strong>PATCH</strong>, press <strong>PARA</strong> for MATRIX and press <strong>REC</strong> on <strong>KNOB ASSIGN</strong>. Use <strong>&lt;</strong> and <strong>&gt;</strong> or turn K5 to select a knob. Press REC, select a parameter or DEFAULT, then press REC again to confirm. PARA goes back a level and PATCH returns to HOME.</p>
+    <p>The assignments apply to the currently edited part on PATCH/HOME and are saved on the Elite when the sequencer is stopped. On PATCH/HOME only the active pad lights up.</p>
+    <h3>Global settings in firmware 1.0.3</h3>
+    <p>Press <strong>GLOBE</strong> to open GLO. The bottom pads select ALG, MIDI, MULTI, AUDIO, SEQ, VELO, KIT and ABOUT from left to right. In the top row, pads 1 and 2 move the cursor, pad 3 is ENTER, pad 4 is BACK, and pad 8 saves the settings. The SAVE pad glows amber when settings need saving.</p>
+    <p>Turn K1–K8 to edit the corresponding on-screen values. Use <strong>&lt;</strong> and <strong>&gt;</strong> to go between pages, or press GLOBE again for the next page. Use ENTER or SEQ REC for actions such as MIDI CC, PANIC and CALIBRATE. PATCH also works as BACK.</p>
     <p>Each newly saved pad includes its own copy of both patches, their unsaved edits, the selected part, MIDI channels, volumes, effect send, voice allocation and unison settings. Changing or deleting a patch in a bank leaves the copy on the pad intact. The pad also recalls tempo when playback is stopped. Older single-patch pads still recall the patch they originally saved. Hold the pad again to save both parts in that slot.</p>
     <p>On the sequencer page, the pads control steps. For descriptions of the synth parameters and sequencer, see the <a href="guide.html">original InfeKt-FM1 guide</a>.</p>
   </section>
@@ -61,6 +70,7 @@
   <section class="panel" id="editor">
     <h2>USB Patch Editor</h2>
     <p>Connect an Elite running InfeKt to Chrome or Edge with a USB data cable. Open the editor, click <strong>Connect editor</strong> and allow MIDI access. Select Part A or B to edit the patch live. To keep the complete sound, save it to a pad on the keyboard.</p>
+    <p>With firmware 1.0.3 or later, <strong>PATCH knobs K1–K8</strong> reads and edits the Elite’s stored knob assignments and shows the active preset pad. Choose <strong>Default</strong> to restore a knob’s original assignment.</p>
     <p><a class="btn plain" href="app.html?device=elite#editor">Open Patch Editor</a></p>
   </section>
 
@@ -72,12 +82,12 @@
   </section>
 
   <section class="panel" id="install">
-    <h2>Install v1.0.0</h2>
+    <h2>Install v1.0.4</h2>
     <p>Use a USB data cable and an <strong>M-VAVE SMK-37 Elite</strong>. The 1.0 release includes the four-bank layout, 16 independent pad presets and both browser tools.</p>
     <ol>
-      <li>Download the <a href="downloads/InfeKt-SMK37-Elite-1.0.0-usb.fwsc" download>Elite firmware package</a> and back up any data you want to keep before switching firmware.</li>
+      <li>Download the <a href="downloads/InfeKt-SMK37-Elite-1.0.4-usb.fwsc" download>Elite firmware package</a> and back up any data you want to keep before switching firmware.</li>
       <li>Use the SMK-aware <a href="https://github.com/fenderberg/fm1-base/tree/5537318ab0cdac664bffead6a815b4045ae51583/tools">fm1-base USB installer</a>. Install its Python MIDI dependencies with <code>python -m pip install mido python-rtmidi</code>.</li>
-      <li>From that checkout, run <code>python tools/fm1_install.py --info</code> to confirm the device identifies as <strong>SMK-37 Elite</strong>. Then run <code>python tools/fm1_install.py /path/to/InfeKt-SMK37-Elite-1.0.0-usb.fwsc</code> and keep USB connected until the installer verifies the restart.</li>
+      <li>From that checkout, run <code>python tools/fm1_install.py --info</code> to confirm the device identifies as <strong>SMK-37 Elite</strong>. Then run <code>python tools/fm1_install.py /path/to/InfeKt-SMK37-Elite-1.0.4-usb.fwsc</code> and keep USB connected until the installer verifies the restart.</li>
     </ol>
     <p>After the restart, press the Globe button and open <strong>ABOUT</strong> to check the firmware version. This port uses USB MIDI. Bluetooth, TRS MIDI input and user wavetable uploads are unavailable.</p>
   </section>

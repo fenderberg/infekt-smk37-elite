@@ -5,7 +5,7 @@
 set -euo pipefail
 port=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$port/../../.." && pwd)
-version=1.0.0
+version=1.0.4
 package="InfeKt-SMK37-Elite-$version-usb.fwsc"
 board=$(cd "${1:?supply the SMK fm1-base checkout}" && pwd)
 work=$(mktemp -d)
